@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use upstream::{Download, Release};
+use upstream::{Download, Observation, Release};
 use url::Url;
 
 const CONFIG_URL: &str = "https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/pcConfig.json";
@@ -190,8 +190,15 @@ fn metadata(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
     retry(|| read_bounded(response(agent, url, MAX_CONFIG)?.into_reader(), MAX_CONFIG))
 }
 
-fn config(agent: &ureq::Agent) -> Result<Release> {
-    Release::parse(&serde_json::from_slice(&metadata(agent, CONFIG_URL)?)?)
+fn config(agent: &ureq::Agent) -> Result<Observation> {
+    let feed = Release::parse(&serde_json::from_slice(&metadata(agent, CONFIG_URL)?)?)?;
+    let records = metadata(agent, upstream::RELEASES)
+        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .unwrap_or_else(|error| {
+            eprintln!("Release history unavailable: {error}");
+            Vec::new()
+        });
+    upstream::select(feed, &records)
 }
 
 fn version_matches(expected: &str, actual: &str) -> bool {
@@ -284,26 +291,36 @@ fn version_key(version: &str) -> Result<Vec<u32>> {
 fn discover(output: &Path, refresh: bool) -> Result<()> {
     let mut registry = load(output)?;
     let agent = agent();
-    let release = config(&agent)?;
-    if !refresh && registry.builds.iter().any(|b| release.matches(b)) {
+    let observed = config(&agent)?;
+    let release = &observed.release;
+    if !refresh && registry.builds.iter().any(|b| observed.matches(b)) {
         eprintln!("{} already indexed", release.version);
         return Ok(());
     }
-    let build = match download(&agent, &release.primary()) {
-        Err(e)
-            if matches!(
-                e.downcast_ref::<ureq::Error>(),
-                Some(ureq::Error::Status(403 | 404, _))
-            ) =>
-        {
-            eprintln!("Primary URL unavailable ({e}); looking up the same Tencent build");
-            let source = release.alternate(|url| metadata(&agent, url))?;
-            download(&agent, &source)?
+    let alternate = || -> Result<Build> {
+        let source = release.alternate(|url| metadata(&agent, url))?;
+        observed.corroborate(&source)?;
+        download(&agent, &source)
+    };
+    let build = if observed.pin.is_some() {
+        eprintln!("Checking newer release {} against Flathub", release.version);
+        alternate()?
+    } else {
+        match download(&agent, &release.primary()) {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<ureq::Error>(),
+                    Some(ureq::Error::Status(403 | 404, _))
+                ) =>
+            {
+                eprintln!("Primary URL unavailable ({e}); looking up the same Tencent build");
+                alternate()?
+            }
+            result => result?,
         }
-        result => result?,
     };
     ensure!(
-        config(&agent)? == release,
+        config(&agent)? == observed,
         "upstream configuration changed during discovery"
     );
     let hash = build.sha256.clone();

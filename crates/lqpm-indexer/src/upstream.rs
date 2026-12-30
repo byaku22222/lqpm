@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::path::Path;
 
 const HOST: &str = "qqdl.gtimg.cn";
+pub const RELEASES: &str =
+    "https://api.github.com/repos/a1515333102/QQ-Releases/releases?per_page=3";
 const HISTORY: &str =
     "https://api.github.com/repos/flathub/com.qq.QQ/commits?path=com.qq.QQ.yaml&per_page=20";
 
@@ -12,6 +14,118 @@ const HISTORY: &str =
 pub struct Release {
     pub url: String,
     pub version: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub release: Release,
+    pub pin: Option<(String, u64)>,
+}
+
+impl Observation {
+    pub fn matches(&self, build: &Build) -> bool {
+        self.release.matches(build)
+            && self
+                .pin
+                .as_ref()
+                .is_none_or(|(sha, size)| *sha == build.sha256 && *size == build.size)
+    }
+
+    pub fn corroborate(&self, alternate: &Download) -> Result<()> {
+        ensure!(
+            self.pin.is_none() || self.pin == alternate.pin,
+            "release digest or size differs from the independent manifest"
+        );
+        Ok(())
+    }
+}
+
+// A regional feed can lag. A release record is a hint, not a download source.
+pub fn select(feed: Release, releases: &[Value]) -> Result<Observation> {
+    let mut best = Observation {
+        release: feed,
+        pin: None,
+    };
+    for record in releases {
+        if record["draft"] != false || record["prerelease"] != false {
+            continue;
+        }
+        let Some(body) = record["body"].as_str() else {
+            continue;
+        };
+        let Some(assets) = record["assets"].as_array() else {
+            continue;
+        };
+        for url in body
+            .split_ascii_whitespace()
+            .filter(|s| s.starts_with("https://qqdl.gtimg.cn/qqfile/"))
+        {
+            let Some(filename) = url.rsplit('/').next() else {
+                continue;
+            };
+            let Some((series, date)) = filename
+                .strip_prefix("QQ_")
+                .and_then(|s| s.strip_suffix("_amd64_01.deb"))
+                .and_then(|s| s.split_once('_'))
+            else {
+                continue;
+            };
+            if date.len() != 6 || !date.bytes().all(|b| b.is_ascii_digit()) || series.contains('-')
+            {
+                continue;
+            }
+            let Ok(key) = super::version_key(&format!("{series}-0")) else {
+                continue;
+            };
+            let previous = best.release.version.split('-').next().unwrap_or_default();
+            let previous_key = super::version_key(&format!("{previous}-0"))?;
+            let previous_date = best
+                .release
+                .url
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.strip_suffix("_amd64_01.deb"))
+                .and_then(|s| s.rsplit_once('_'))
+                .map(|(_, d)| d);
+            if key < previous_key
+                || (key == previous_key && !previous_date.is_some_and(|d| date > d))
+            {
+                continue;
+            }
+            let release = Release {
+                url: url.into(),
+                version: series.into(),
+            };
+            if release.alternate_prefix().is_none() {
+                continue;
+            }
+            let Some(asset) = assets
+                .iter()
+                .find(|a| a["name"] == filename && a["state"] == "uploaded")
+            else {
+                continue;
+            };
+            let Some(hash) = asset["digest"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("sha256:"))
+            else {
+                continue;
+            };
+            let Some(size) = asset["size"].as_u64() else {
+                continue;
+            };
+            if hash.len() == 64
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && (1..=MAX_PACKAGE_BYTES).contains(&size)
+            {
+                best = Observation {
+                    release,
+                    pin: Some((hash.to_ascii_lowercase(), size)),
+                };
+            }
+        }
+    }
+    Ok(best)
 }
 
 #[derive(Debug)]
@@ -222,5 +336,31 @@ mod tests {
                 .match_manifest(MANIFEST.replace(key, "missing:").as_bytes())
                 .is_err());
         }
+    }
+
+    #[test]
+    fn stale_feed_requires_two_matching_public_records() {
+        let stale = || {
+            Release { version: "3.2.34".into(), url: "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.36/release/9ee04bef/QQ_3.2.34_260924_amd64_01.deb".into() }
+        };
+        let alternate = release()
+            .match_manifest(MANIFEST.as_bytes())
+            .unwrap()
+            .unwrap();
+        let hash = &alternate.pin.as_ref().unwrap().0;
+        let mut record = json!({"body":format!("| {} |",release().url), "draft":false, "prerelease":false,
+            "assets":[{"state":"uploaded","name":"QQ_3.2.36_261216_amd64_01.deb","size":5,"digest":format!("sha256:{hash}")}]});
+        let observe = |v: &Value| select(stale(), std::slice::from_ref(v)).unwrap();
+        let current = observe(&record);
+        assert_eq!(current.release, release());
+        current.corroborate(&alternate).unwrap();
+        assert!(select(release(), std::slice::from_ref(&record))
+            .unwrap()
+            .pin
+            .is_none());
+        record["assets"][0]["size"] = json!(6);
+        assert!(observe(&record).corroborate(&alternate).is_err());
+        record["assets"][0]["digest"] = Value::Null;
+        assert_eq!(observe(&record).release, stale());
     }
 }
