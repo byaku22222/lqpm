@@ -1,30 +1,24 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { Masthead, useTerminal } from './terminal'
 import './style.css'
 
+const indexUrl = './api/v1/index.json'
+const projectUrl = 'https://github.com/byaku22222/lqpm'
 const bytes = (n) =>
-  Number.isFinite(n)
-    ? n < 1024
-      ? `${n} B`
-      : n < 1048576
-        ? `${(n / 1024).toFixed(1)} KiB`
-        : `${(n / 1048576).toFixed(1)} MiB`
-    : '—'
+  n < 1024
+    ? `${n} B`
+    : n < 1048576
+      ? `${(n / 1024).toFixed(1)} KiB`
+      : `${(n / 1048576).toFixed(1)} MiB`
+const count = (n) => n.toLocaleString('en-US')
 const quote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`
-const safeSource = (value) => {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && !url.username && !url.password
-      ? url.href
-      : null
-  } catch {
-    return null
-  }
-}
-const isHash = (value) =>
-  typeof value === 'string' && /^[a-f\d]{64}$/i.test(value)
+const selector = (b) =>
+  b.demo ? b.version : `${b.version}@${b.sha256.slice(0, 12)}`
+const isHash = (s) => typeof s === 'string' && /^[a-f\d]{64}$/i.test(s)
 const validBuild = (b) =>
   b &&
+  typeof b.version === 'string' &&
   /^\d+\.\d+\.\d+-\d+$/.test(b.version) &&
   b.arch === 'amd64' &&
   isHash(b.sha256) &&
@@ -39,60 +33,27 @@ const validBuild = (b) =>
       isHash(f.sha256) &&
       typeof f.executable === 'boolean',
   ) &&
-  b.profiles &&
-  Array.isArray(b.profiles.full)
+  Array.isArray(b.profiles?.full) &&
+  (b.profiles.native === undefined || Array.isArray(b.profiles.native))
 
-function Copy({ value, label = '复制' }) {
-  const [status, setStatus] = useState('')
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(value)
-      setStatus('已复制')
-    } catch {
-      setStatus('复制失败，请手动选择')
-    }
-    setTimeout(() => setStatus(''), 2200)
+function safeSource(value) {
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && !url.username && !url.password)
+      return url.href
+  } catch {
+    return null
   }
-  return (
-    <button className="copy" onClick={copy} aria-label={`${label} ${value}`}>
-      {status || label} <span aria-hidden="true">↗</span>
-    </button>
-  )
-}
-function Command({ children }) {
-  return (
-    <div className="command">
-      <code>{children}</code>
-      <Copy value={children} />
-    </div>
-  )
-}
-function State({ icon, title, children, action }) {
-  return (
-    <div className="state">
-      <div className="state-icon">{icon}</div>
-      <h3>{title}</h3>
-      <p>{children}</p>
-      {action}
-    </div>
-  )
 }
 
-function App() {
-  const [data, setData] = useState(null)
+function useRegistry() {
+  const [builds, setBuilds] = useState(null)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const [selected, setSelected] = useState('')
-  const [versionQuery, setVersionQuery] = useState('')
-  const [arch, setArch] = useState('all')
-  const [fileQuery, setFileQuery] = useState('')
-  const [activeFile, setActiveFile] = useState('')
-
   useEffect(() => {
     const controller = new AbortController()
-    setData(null)
     setError('')
-    fetch('./api/v1/index.json', { signal: controller.signal })
+    fetch(indexUrl, { signal: controller.signal })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`)
         return r.json()
@@ -102,414 +63,539 @@ function App() {
           json?.schema !== 1 ||
           !Array.isArray(json.builds) ||
           !json.builds.every(validBuild)
-        )
+        ) {
           throw new Error('索引格式不符合 schema 1')
-        setData(
+        }
+        setBuilds(
           json.builds.sort(
             (a, b) =>
               Number(a.demo) - Number(b.demo) ||
               b.version.localeCompare(a.version, 'en', { numeric: true }),
           ),
         )
-        setSelected('')
       })
       .catch((e) => {
         if (e.name !== 'AbortError') setError(e.message)
       })
     return () => controller.abort()
   }, [attempt])
-  const builds = data || []
+  return { builds, error, retry: () => setAttempt((n) => n + 1) }
+}
+
+function Copy({ value, label }) {
+  const [status, setStatus] = useState('')
+  const timeout = useRef()
+  useEffect(() => {
+    setStatus('')
+    return () => clearTimeout(timeout.current)
+  }, [value])
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value)
+      setStatus('已复制')
+    } catch {
+      setStatus('请手动复制')
+    }
+    clearTimeout(timeout.current)
+    timeout.current = setTimeout(() => setStatus(''), 1800)
+  }
+  return (
+    <button className="copy" onClick={copy} aria-label={`复制${label}`}>
+      [<span aria-live="polite">{status || '复制'}</span>]
+    </button>
+  )
+}
+
+function Panel({ title, tag, extra, children, className, id }) {
+  return (
+    <section id={id} className={`panel ${className}`} aria-label={title}>
+      <div className="legend">
+        <h2>{title}</h2>
+        <span>{tag}</span>
+      </div>
+      {extra && <div className="legend end">{extra}</div>}
+      {children}
+    </section>
+  )
+}
+
+function Search({ name, hint, shortcut, value, onChange }) {
+  return (
+    <label className="search">
+      <span aria-hidden="true">&gt;</span>
+      <input
+        type="text"
+        spellCheck="false"
+        autoComplete="off"
+        value={value}
+        aria-label={name}
+        placeholder={hint}
+        onChange={(e) => onChange(e.target.value)}
+        data-shortcut={shortcut}
+        aria-keyshortcuts={shortcut}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+            if (value) onChange('')
+            else e.target.blur()
+          }
+        }}
+      />
+      {value ? (
+        <button
+          type="button"
+          onClick={() => onChange('')}
+          aria-label={`清空${name}`}
+        >
+          [x]
+        </button>
+      ) : (
+        <kbd>{shortcut}</kbd>
+      )}
+    </label>
+  )
+}
+
+function Digest({ value, label }) {
+  return (
+    <div className="digest">
+      <span className="dim">SHA-256</span>
+      <code>{value}</code>
+      <Copy value={value} label={`${label} SHA-256`} />
+    </div>
+  )
+}
+
+function Package({ build }) {
+  const source = safeSource(build.source_url)
+  return (
+    <Panel title="构建详情" tag="PACKAGE" className="package">
+      <div className="package-top">
+        <div className="version-title">
+          <h3>{build.version}</h3>
+          <span>{build.arch}</span>
+        </div>
+        {source ? (
+          <a
+            className="download"
+            href={source}
+            target="_blank"
+            rel="noreferrer"
+            title={source}
+          >
+            <span aria-hidden="true">↓</span> 下载 DEB
+          </a>
+        ) : (
+          <span className="dim">本地导入</span>
+        )}
+      </div>
+      {build.demo && (
+        <p className="demo-notice">[DEMO] 合成测试包，不含 QQ 二进制。</p>
+      )}
+      <div className="metrics">
+        <span>
+          包大小 <b>{bytes(build.size)}</b>
+        </span>
+        <span>
+          文件 <b>{count(build.files.length)}</b>
+        </span>
+        <span>
+          组件 <b>{build.profiles.native?.length ? 'full / native' : 'full'}</b>
+        </span>
+      </div>
+      <Digest value={build.sha256} label="安装包" />
+    </Panel>
+  )
+}
+
+function Command({ label, value }) {
+  return (
+    <div className="command">
+      <div>
+        {label}
+        <Copy value={value} label={`${label}命令`} />
+      </div>
+      <code>
+        {value
+          .split(/( +)/)
+          .map((part, i) =>
+            part.startsWith(' ') ? part : <span key={i}>{part}</span>,
+          )}
+      </code>
+    </div>
+  )
+}
+
+function Guide({ build, file }) {
+  const [offline, setOffline] = useState(false)
+  const canDownload = !build.demo && !!safeSource(build.source_url)
+  const local = offline || !canDownload
+  const version = selector(build)
+  const mode = local ? '--offline' : '--remote'
+  return (
+    <Panel title="命令行" tag="CLI" id="guide" className="guide">
+      <div className="segments" aria-label="命令来源">
+        <button
+          aria-pressed={!local}
+          disabled={!canDownload}
+          onClick={() => setOffline(false)}
+        >
+          在线
+        </button>
+        <button aria-pressed={local} onClick={() => setOffline(true)}>
+          离线
+        </button>
+      </div>
+      {build.demo && (
+        <Command
+          label="生成示例"
+          value={`python3 fixtures/make_deb.py linuxqq.deb --version ${build.version}`}
+        />
+      )}
+      {local && (
+        <Command label="导入 DEB" value="lqpm import ./linuxqq.deb --offline" />
+      )}
+      <Command label="查看清单" value={`lqpm files ${version} ${mode}`} />
+      <Command
+        label="安装组件"
+        value={`lqpm install ${version} ${mode} --profile ${build.profiles.native?.length ? 'native' : 'full'}`}
+      />
+      {file && (
+        <Command
+          label="导出所选文件"
+          value={`lqpm get ${version} ${quote(file.path)} ${mode}`}
+        />
+      )}
+      <p className="hint">
+        {local ? '文件路径相对于 /opt/QQ/。' : '首次获取文件时会下载完整 DEB。'}
+      </p>
+    </Panel>
+  )
+}
+
+const FileRow = React.memo(function FileRow({ file, active, select }) {
+  return (
+    <button
+      className="file-row"
+      aria-pressed={active}
+      tabIndex={active ? 0 : -1}
+      onClick={() => select(file.path)}
+    >
+      <span className="path">
+        <span aria-hidden="true">{active ? '>' : ' '}</span>
+        {file.path}
+      </span>
+      <span>{bytes(file.size)}</span>
+      <span className={file.executable ? 'executable' : ''}>
+        {file.executable ? 'EXEC' : 'FILE'}
+      </span>
+    </button>
+  )
+})
+
+function Files({
+  build,
+  query,
+  search,
+  file,
+  files,
+  select,
+  nativeOnly,
+  setNativeOnly,
+}) {
+  const native = build.profiles.native?.length || 0
+  const total = nativeOnly ? native : build.files.length
+  const table = useRef(null)
+  useEffect(() => {
+    table.current.scrollTop = 0
+  }, [files])
+  function navigate(e) {
+    if (!e.target.classList.contains('file-row')) return
+    const next = {
+      ArrowDown: e.target.nextElementSibling,
+      ArrowUp: e.target.previousElementSibling,
+      Home: e.currentTarget.querySelector('.file-row'),
+      End: e.currentTarget.lastElementChild,
+    }[e.key]
+    if (!next?.classList?.contains('file-row')) return
+    e.preventDefault()
+    next.focus({ preventScroll: true })
+    next.scrollIntoView({ block: 'nearest' })
+    next.click()
+  }
+  return (
+    <Panel
+      title="文件浏览"
+      tag="FILES"
+      extra={
+        <span>
+          {count(files.length)} / {count(total)}
+        </span>
+      }
+      className="files"
+    >
+      <div className="files-tools">
+        <Search
+          name="搜索文件路径"
+          hint="搜索 /opt/QQ/ 下的文件"
+          shortcut="/"
+          value={query}
+          onChange={search}
+        />
+        <div className="segments" aria-label="文件集合">
+          <button
+            aria-pressed={!nativeOnly}
+            onClick={() => setNativeOnly(false)}
+          >
+            全部
+          </button>
+          <button
+            aria-pressed={nativeOnly}
+            disabled={!native}
+            onClick={() => setNativeOnly(true)}
+          >
+            native ({native})
+          </button>
+        </div>
+      </div>
+      <div className="file-table" ref={table} onKeyDown={navigate}>
+        <div className="table-head">
+          <span>文件路径</span>
+          <span>大小</span>
+          <span>类型</span>
+        </div>
+        {files.length ? (
+          files.map((f) => (
+            <FileRow
+              key={f.path}
+              file={f}
+              active={file === f}
+              select={select}
+            />
+          ))
+        ) : (
+          <p className="empty">没有匹配的文件路径</p>
+        )}
+      </div>
+      {file && (
+        <div className="file-detail">
+          <code className="selected-path">/opt/QQ/{file.path}</code>
+          <Digest value={file.sha256} label="文件" />
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+const Catalog = React.memo(function Catalog({ builds }) {
+  const [selected, setSelected] = useState('')
+  const [versionQuery, setVersionQuery] = useState('')
+  const [arch, setArch] = useState('all')
+  const [fileQuery, setFileQuery] = useState('')
+  const [activeFile, setActiveFile] = useState('')
+  const [nativeOnly, setNativeOnly] = useState(false)
   const arches = [...new Set(builds.map((b) => b.arch))]
   const filtered = builds.filter(
     (b) =>
       `${b.version} ${b.arch} ${b.sha256}`
         .toLowerCase()
-        .includes(versionQuery.toLowerCase()) &&
+        .includes(versionQuery.trim().toLowerCase()) &&
       (arch === 'all' || b.arch === arch),
   )
   const current = filtered.find((b) => b.sha256 === selected) || filtered[0]
-  const files = useMemo(
-    () =>
-      current?.files.filter((f) =>
-        f.path.toLowerCase().includes(fileQuery.toLowerCase()),
-      ) || [],
-    [current, fileQuery],
-  )
+  const native = nativeOnly && !!current?.profiles.native?.length
+  const files = useMemo(() => {
+    if (!current) return []
+    const selectedPaths = native && new Set(current.profiles.native)
+    const query = fileQuery.trim().toLowerCase()
+    return current.files.filter(
+      (file) =>
+        (!native || selectedPaths.has(file.path)) &&
+        file.path.toLowerCase().includes(query),
+    )
+  }, [current, fileQuery, native])
   const file = files.find((f) => f.path === activeFile) || files[0]
-  const source = current && safeSource(current.source_url)
-  const native =
-    current &&
-    Array.isArray(current.profiles.native) &&
-    current.profiles.native.length > 0
-  const commandVersion = current && (current.demo ? current.version : `${current.version}@${current.sha256.slice(0, 12)}`)
-  const selectBuild = (b) => {
-    setSelected(b.sha256)
+  function selectBuild(build) {
+    setSelected(build.sha256)
     setFileQuery('')
     setActiveFile('')
+    setNativeOnly(false)
   }
-
+  useEffect(() => {
+    function shortcut(e) {
+      if (
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        e.isComposing ||
+        /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)
+      )
+        return
+      const key = e.key.toUpperCase()
+      if (key !== '/' && key !== 'V') return
+      const input = document.querySelector(`input[data-shortcut="${key}"]`)
+      if (input) {
+        e.preventDefault()
+        input.focus()
+        input.select()
+      }
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [])
   return (
-    <>
-      <header className="topbar">
-        <div className="wrap top-inner">
-          <a className="brand" href="#top" aria-label="LQPM Registry 首页">
-            <span className="brand-mark">
-              L<span>▸</span>
-            </span>
-            <span>
-              LQPM <b>Registry</b>
-            </span>
-          </a>
-          <nav>
-            <a href="#catalog">浏览索引</a>
-            <a href="#guide">离线指南</a>
-            <a className="nav-tag" href="https://github.com/byaku22222/lqpm">
-              GitHub ↗
-            </a>
-          </nav>
-        </div>
-      </header>
-      <main id="top">
-        <section className="hero wrap">
-          <div className="hero-copy">
-            <div className="eyebrow">
-              <span className="dot" /> LQPM REGISTRY{' '}
-              <span className="eyebrow-line" /> V1
-            </div>
-            <h1>
-              Linux QQ <em>版本索引</em>
-            </h1>
-            <p>查询 amd64 DEB 的文件清单、组件和 SHA-256。</p>
-            <div className="hero-actions">
-              <a className="button primary" href="#catalog">
-                浏览版本 <span>↘</span>
-              </a>
-              <a className="text-link" href="./api/v1/index.json">
-                JSON 索引 <span>→</span>
-              </a>
-            </div>
-          </div>
-          <div className="hero-art" aria-hidden="true">
-            <div className="art-top">
-              <span>PACKAGE / INDEX</span>
-              <span>AMD64</span>
-            </div>
-            <div className="art-box">
-              <div className="art-orbit orbit-one" />
-              <div className="art-orbit orbit-two" />
-              <div className="cube">
-                <span>▦</span>
-              </div>
-              <span className="art-label label-a">MANIFEST</span>
-              <span className="art-label label-b">SHA-256</span>
-              <span className="art-label label-c">DEB</span>
-            </div>
-            <div className="art-bottom">
-              <span>LINUX / X86_64</span>
-              <span>✳</span>
-            </div>
-          </div>
-        </section>
-        <section className="catalog-section" id="catalog">
-          <div className="wrap">
-            <div className="section-head">
-              <div>
-                <div className="eyebrow">
-                  <span className="dot" /> PACKAGE EXPLORER
-                </div>
-                <h2>构建与文件</h2>
-              </div>
-              <div className="section-number">
-                INDEX <b>01</b> / 02
-              </div>
-            </div>
-            {error ? (
-              <State
-                icon="!"
-                title="索引暂时无法加载"
-                action={
-                  <button
-                    className="button secondary"
-                    onClick={() => setAttempt((x) => x + 1)}
-                  >
-                    重新加载 ↻
-                  </button>
-                }
-              >
-                请检查网络连接或确认部署目录中存在 api/v1/index.json。
-                <br />
-                <span className="muted">{error}</span>
-              </State>
-            ) : !data ? (
-              <State icon="◌" title="正在读取索引" />
-            ) : builds.length === 0 ? (
-              <State icon="▤" title="暂无构建记录" />
+    <div className="catalog" id="catalog">
+      <div className="column">
+        <Panel
+          title="版本列表"
+          tag="BUILDS"
+          className="versions"
+          extra={<span>{String(filtered.length).padStart(2, '0')}</span>}
+        >
+          <Search
+            name="搜索版本或架构"
+            hint="版本 / SHA-256"
+            shortcut="V"
+            value={versionQuery}
+            onChange={setVersionQuery}
+          />
+          <label className="arch">
+            架构
+            <select
+              value={arch}
+              onChange={(e) => setArch(e.target.value)}
+              aria-label="筛选架构"
+            >
+              <option value="all">全部架构</option>
+              {arches.map((a) => (
+                <option key={a}>{a}</option>
+              ))}
+            </select>
+          </label>
+          <div className="build-list">
+            {filtered.length ? (
+              filtered.map((b) => (
+                <button
+                  key={b.sha256}
+                  className="build-item"
+                  aria-pressed={current === b}
+                  onClick={() => selectBuild(b)}
+                >
+                  <span className="pointer" aria-hidden="true">
+                    {current === b ? '>' : ' '}
+                  </span>
+                  <span>
+                    <strong>{b.version}</strong>
+                    <small>
+                      {b.arch} / {b.sha256.slice(0, 10)}
+                    </small>
+                  </span>
+                  {b.demo ? <em>DEMO</em> : b === builds[0] && <em>LATEST</em>}
+                </button>
+              ))
             ) : (
-              <div className="explorer">
-                <aside className="sidebar">
-                  <div className="sidebar-heading">
-                    <div>
-                      <span className="mini-label">AVAILABLE BUILDS</span>
-                      <h3>
-                        版本列表 <span>{filtered.length}</span>
-                      </h3>
-                    </div>
-                  </div>
-                  <label className="search">
-                    <span>⌕</span>
-                    <input
-                      value={versionQuery}
-                      onChange={(e) => setVersionQuery(e.target.value)}
-                      placeholder="版本、架构或 SHA-256"
-                      aria-label="搜索版本或架构"
-                    />
-                  </label>
-                  <label className="filter-label">
-                    架构{' '}
-                    <select
-                      value={arch}
-                      onChange={(e) => setArch(e.target.value)}
-                      aria-label="筛选架构"
-                    >
-                      <option value="all">全部架构</option>
-                      {arches.map((a) => (
-                        <option key={a} value={a}>
-                          {a}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="build-list">
-                    {filtered.length ? (
-                      filtered.map((b) => (
-                        <button
-                          key={b.sha256}
-                          aria-pressed={current === b}
-                          className={`build-item ${current === b ? 'selected' : ''}`}
-                          onClick={() => selectBuild(b)}
-                        >
-                          <span className="build-icon">▦</span>
-                          <span className="build-text">
-                            <strong>{b.version}</strong>
-                            <small>
-                              {b.arch} <span>·</span> {b.sha256.slice(0, 10)}
-                            </small>
-                            {b.demo && (
-                              <small className="demo-label">演示</small>
-                            )}
-                          </span>
-                          <span className="item-arrow">↗</span>
-                        </button>
-                      ))
-                    ) : (
-                      <div className="list-empty">无匹配版本</div>
-                    )}
-                  </div>
-                  <div className="sidebar-foot">
-                    <span className="dot" /> STATIC INDEX <span>SCHEMA 01</span>
-                  </div>
-                </aside>
-                <div className="detail">
-                  {current ? (
-                    <>
-                      <div className="detail-top">
-                        <div>
-                          <div className="breadcrumb">
-                            REGISTRY <span>/</span> BUILD DETAIL
-                          </div>
-                          <div className="title-row">
-                            <h3>{current.version}</h3>
-                            <span className="arch-badge">{current.arch}</span>
-                            {current.demo && (
-                              <span className="demo-badge">演示</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                      {current.demo && (
-                        <div className="demo-notice">
-                          <strong>合成测试包</strong> · 文件内容为测试文本，不含
-                          QQ 二进制。
-                        </div>
-                      )}
-                      <div className="metrics">
-                        <div>
-                          <span>PACKAGE SIZE</span>
-                          <strong>{bytes(current.size)}</strong>
-                        </div>
-                        <div>
-                          <span>FILES</span>
-                          <strong>
-                            {current.files.length} <small>个文件</small>
-                          </strong>
-                        </div>
-                        <div>
-                          <span>PROFILES</span>
-                          <strong>full{native ? ' / native' : ''}</strong>
-                        </div>
-                        <div>
-                          <span>SOURCE</span>
-                          {source ? (
-                            <a href={source} target="_blank" rel="noreferrer">
-                              来源链接 ↗
-                            </a>
-                          ) : (
-                            <strong className="muted">未提供</strong>
-                          )}
-                        </div>
-                      </div>
-                      <div className="hash-row">
-                        <div>
-                          <span className="mini-label">PACKAGE SHA-256</span>
-                          <code>{current.sha256}</code>
-                        </div>
-                        <Copy value={current.sha256} />
-                      </div>
-                      <p className="source-note">
-                        路径相对于 /opt/QQ。摘要由索引器计算。
-                      </p>
-                      <div className="files-head">
-                        <div>
-                          <span className="mini-label">CONTENTS</span>
-                          <h3>
-                            文件浏览{' '}
-                            <span>
-                              {files.length} / {current.files.length}
-                            </span>
-                          </h3>
-                        </div>
-                        <label className="search file-search">
-                          <span>⌕</span>
-                          <input
-                            value={fileQuery}
-                            onChange={(e) => {
-                              setFileQuery(e.target.value)
-                              setActiveFile('')
-                            }}
-                            placeholder="搜索文件路径"
-                            aria-label="搜索文件路径"
-                          />
-                        </label>
-                      </div>
-                      <div className="file-table" key={`${current.sha256}:${fileQuery}`}>
-                        <div className="table-head">
-                          <span>文件路径</span>
-                          <span>大小</span>
-                          <span>类型</span>
-                          <span />
-                        </div>
-                        {files.length ? (
-                          files.map((f, i) => (
-                            <button
-                              className={`file-row ${file === f ? 'file-active' : ''}`}
-                              aria-pressed={file === f}
-                              key={`${f.path}-${i}`}
-                              onClick={() => setActiveFile(f.path)}
-                            >
-                              <span className="path">
-                                <span className="file-icon">▤</span>
-                                {f.path}
-                              </span>
-                              <span>{bytes(f.size)}</span>
-                              <span>{f.executable ? '可执行' : '文件'}</span>
-                              <span>↗</span>
-                            </button>
-                          ))
-                        ) : (
-                          <div className="list-empty">没有匹配的文件路径。</div>
-                        )}
-                      </div>
-                      {file && (
-                        <div className="file-detail">
-                          <div>
-                            <span className="mini-label">
-                              SELECTED FILE / SHA-256
-                            </span>
-                            <code>{file.sha256}</code>
-                          </div>
-                          <Copy value={file.sha256} />
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <State icon="⌕" title="没有匹配的构建">
-                      调整筛选条件以查看其他版本。
-                    </State>
-                  )}
-                </div>
-              </div>
+              <p className="empty">无匹配版本</p>
             )}
           </div>
-        </section>
-        <section className="guide wrap" id="guide">
-          <div className="section-head">
-            <div>
-              <div className="eyebrow">
-                <span className="dot" /> OFFLINE WORKFLOW
-              </div>
-              <h2>离线使用</h2>
-            </div>
-            <div className="section-number">
-              GUIDE <b>02</b> / 02
-            </div>
+        </Panel>
+        {current && <Guide build={current} file={file} />}
+      </div>
+      <div className="column">
+        {current ? (
+          <>
+            <Package build={current} />
+            <Files
+              build={current}
+              query={fileQuery}
+              search={(q) => {
+                setFileQuery(q)
+                setActiveFile('')
+              }}
+              file={file}
+              files={files}
+              select={setActiveFile}
+              nativeOnly={native}
+              setNativeOnly={(v) => {
+                setNativeOnly(v)
+                setActiveFile('')
+              }}
+            />
+          </>
+        ) : (
+          <div id="guide" className="state">
+            <p>未找到构建</p>
+            <button
+              onClick={() => {
+                setArch('all')
+                setVersionQuery('')
+              }}
+            >
+              [ 重置筛选 ]
+            </button>
           </div>
-          <div className="guide-grid">
-            <div className="guide-intro">
-              <span className="guide-icon">⌁</span>
-              <h3>选择文件集合</h3>
-              <p>
-                full 保留 /opt/QQ 下的常规文件。native
-                只安装当前构建列出的原生组件。
-              </p>
-              <span className="guide-note">LQPM CLI</span>
-            </div>
-            <div className="steps">
-              <div className="step">
-                <span className="step-no">01</span>
-                <div>
-                  <h4>导入本地软件包</h4>
-                  {current?.demo && (
-                    <Command>{`python3 fixtures/make_deb.py linuxqq.deb --version ${current.version}`}</Command>
-                  )}
-                  <Command>lqpm import ./linuxqq.deb --offline</Command>
-                </div>
-              </div>
-              <div className="step">
-                <span className="step-no">02</span>
-                <div>
-                  <h4>查看清单、安装和导出</h4>
-                  {current ? (
-                    <>
-                      <Command>{`lqpm files ${commandVersion}`}</Command>
-                      <Command>{`lqpm install ${commandVersion} --profile ${native ? 'native' : 'full'}`}</Command>
-                      {file && (
-                        <Command>{`lqpm get ${commandVersion} ${quote(file.path)}`}</Command>
-                      )}
-                    </>
-                  ) : (
-                    <div className="command disabled">选择构建后显示命令</div>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
-      <footer>
-        <div className="wrap footer-inner">
-          <a className="brand footer-brand" href="#top">
-            <span className="brand-mark">
-              L<span>▸</span>
-            </span>
-            <span>
-              LQPM <b>Registry</b>
-            </span>
+        )}
+      </div>
+    </div>
+  )
+})
+
+function App() {
+  const { builds, error, retry } = useRegistry()
+  const { moving, green, controls } = useTerminal()
+  return (
+    <div
+      id="top"
+      className={`terminal ${green ? 'green' : ''} ${moving ? 'moving' : ''}`}
+    >
+      <header>
+        <div className="wrap bar">
+          <a href="#top" className="brand" aria-label="LQPM Registry 首页">
+            <b>&gt;_</b> LQPM <span>/ REGISTRY</span>
           </a>
-          <p>Linux QQ Package Manager · 非官方项目</p>
-          <span>PACKAGE INDEX / V1</span>
+          <nav>
+            {!!builds?.length && (
+              <>
+                <a href="#catalog">索引</a>
+                <a href="#guide">命令行</a>
+              </>
+            )}
+            <a href={indexUrl}>JSON</a>
+            <a href={projectUrl}>
+              GitHub <span aria-hidden="true">↗</span>
+            </a>
+          </nav>
+          {controls}
         </div>
+      </header>
+      <main className="wrap">
+        <Masthead
+          moving={moving}
+          version={builds?.find((b) => !b.demo)?.version}
+        />
+        {error ? (
+          <div role="alert" className="state">
+            <p>[ERR] 索引加载失败：{error}</p>
+            <button onClick={retry}>[ 重新加载 ]</button>
+          </div>
+        ) : !builds ? (
+          <div className="state" role="status">
+            [ ... ] 正在读取索引
+          </div>
+        ) : !builds.length ? (
+          <div className="state">[ 0 ] 暂无构建记录</div>
+        ) : (
+          <Catalog builds={builds} />
+        )}
+      </main>
+      <footer className="wrap">
+        <span>
+          Linux QQ Package Manager <span className="dim">// 非官方项目</span>
+        </span>
+        <div className="shortcuts">
+          <kbd>V</kbd> 版本 <kbd>/</kbd> 文件 <kbd>Esc</kbd> 清空
+        </div>
+        <a href="#top">[ TOP ↑ ]</a>
       </footer>
-    </>
+    </div>
   )
 }
 
