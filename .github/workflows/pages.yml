@@ -2,6 +2,9 @@ name: Registry site
 on:
   workflow_dispatch:
   workflow_call:
+  push:
+    branches: [main]
+    paths: ['web/**', '.github/workflows/pages.yml']
 
 permissions:
   contents: read
@@ -12,31 +15,63 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_REGISTRY != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - name: Load published catalog
+      - id: check
+        name: Compare published site with the current catalog and web sources
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          enabled=$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_pages)
+          if [[ "$enabled" != true ]]; then
+            echo 'Pages is disabled. Select Settings → Pages → GitHub Actions to enable deployment.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          site=$(gh api "repos/$GITHUB_REPOSITORY/pages")
+          if [[ "$(jq -r .build_type <<< "$site")" != workflow ]]; then
+            echo 'Pages uses another source. Select GitHub Actions to enable deployment.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           git fetch --no-tags --depth=1 origin refs/heads/catalog
+          revision=$(git rev-parse HEAD:web HEAD:.github/workflows/pages.yml FETCH_HEAD:index.json | sha256sum | cut -d' ' -f1)
+          url=$(jq -r .html_url <<< "$site")
+          if [[ "$(curl --proto '=https' --max-time 15 -fsS "${url%/}/revision.txt" || true)" == "$revision" ]]; then
+            echo 'Published site is current.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           mkdir -p web/public/api/v1
           git show FETCH_HEAD:index.json >web/public/api/v1/index.json
+          printf '%s\n' "$revision" >web/public/revision.txt
           cargo run --locked -p lqpm-indexer -- check web/public/api/v1/index.json
-      - run: npm ci --ignore-scripts && npm run build
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.deploy == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - if: steps.check.outputs.deploy == 'true'
+        run: npm ci --ignore-scripts && npm run build
         working-directory: web
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+      - if: steps.check.outputs.deploy == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: web/dist
 
   deploy:
     needs: build
+    if: needs.build.outputs.deploy == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write

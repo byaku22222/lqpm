@@ -1,16 +1,17 @@
-use anyhow::{anyhow, bail, Context, Result};
+mod upstream;
+
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use lqpm_core::{inspect, Build, Registry};
-use serde_json::Value;
+use lqpm_core::{inspect, Build, Registry, MAX_PACKAGE_BYTES};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use upstream::{Download, Release};
 use url::Url;
 
 const CONFIG_URL: &str = "https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/pcConfig.json";
 const MAX_CONFIG: u64 = 1024 * 1024;
-const MAX_DEB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(version, about = "Build a static Linux QQ package index")]
@@ -37,6 +38,9 @@ enum Command {
     Discover {
         #[arg(long)]
         output: PathBuf,
+        /// Re-download and verify even when the published build matches the feed.
+        #[arg(long)]
+        refresh: bool,
     },
 }
 
@@ -126,14 +130,41 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(90))
         .timeout_write(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .user_agent(concat!("lqpm-indexer/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
+fn transient(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::Transport(_) | ureq::Error::Status(408 | 429 | 500..=599, _)) => true,
+        Some(_) => false,
+        None => error.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+        }),
+    }
+}
+
+fn retry<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay in [2, 8] {
+        match run() {
+            Err(e) if transient(&e) => {
+                eprintln!("Transient failure ({e}); retrying in {delay}s");
+                std::thread::sleep(Duration::from_secs(delay));
+            }
+            result => return result,
+        }
+    }
+    run()
+}
+
 fn response(agent: &ureq::Agent, url: &str, limit: u64) -> Result<ureq::Response> {
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| anyhow!("download failed: {e}"))?;
+    let response = agent.get(url).set("Accept-Encoding", "identity").call()?;
     if response.status() != 200 {
         bail!("unexpected HTTP status {}", response.status());
     }
@@ -155,25 +186,12 @@ fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn config(agent: &ureq::Agent) -> Result<(String, String)> {
-    let response = response(agent, CONFIG_URL, MAX_CONFIG)?;
-    let value: Value = serde_json::from_slice(&read_bounded(response.into_reader(), MAX_CONFIG)?)
-        .context("invalid upstream JSON")?;
-    let linux = value
-        .get("Linux")
-        .ok_or_else(|| anyhow!("missing Linux configuration"))?;
-    let download = linux
-        .pointer("/x64DownloadUrl/deb")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("missing Linux.x64DownloadUrl.deb"))?;
-    https_url(download, Some("qqdl.gtimg.cn"))?;
-    let version = linux
-        .get("version")
-        .and_then(Value::as_str)
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| anyhow!("missing Linux.version"))?
-        .to_owned();
-    Ok((download.to_owned(), version))
+fn metadata(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
+    retry(|| read_bounded(response(agent, url, MAX_CONFIG)?.into_reader(), MAX_CONFIG))
+}
+
+fn config(agent: &ureq::Agent) -> Result<Release> {
+    Release::parse(&serde_json::from_slice(&metadata(agent, CONFIG_URL)?)?)
 }
 
 fn version_matches(expected: &str, actual: &str) -> bool {
@@ -184,35 +202,114 @@ fn version_matches(expected: &str, actual: &str) -> bool {
                 .is_some_and(|(series, _)| expected == series))
 }
 
-fn discover(output: &Path) -> Result<()> {
-    let agent = agent();
-    let (url, expected_version) = config(&agent)?;
-    let response = response(&agent, &url, MAX_DEB)?;
-    let mut reader = response.into_reader().take(MAX_DEB + 1);
-    let mut package = tempfile::NamedTempFile::new()?;
-    let copied = io::copy(&mut reader, &mut package).context("downloading package")?;
-    if copied > MAX_DEB {
-        bail!("package exceeds size limit");
-    }
-    package.flush()?;
+fn download(agent: &ureq::Agent, source: &Download) -> Result<Build> {
+    let limit = source
+        .pin
+        .as_ref()
+        .map_or(MAX_PACKAGE_BYTES, |(_, size)| *size);
+    let package = retry(|| {
+        let response = response(agent, &source.url, limit)?;
+        let length = response
+            .header("Content-Length")
+            .map(str::parse::<u64>)
+            .transpose()?;
+        let mut reader = response.into_reader().take(limit + 1);
+        let mut package = tempfile::NamedTempFile::new()?;
+        let copied = io::copy(&mut reader, &mut package).context("downloading package")?;
+        ensure!(copied <= limit, "package exceeds size limit");
+        if length.is_some_and(|n| n != copied) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete DEB").into());
+        }
+        package.flush()?;
+        Ok(package)
+    })?;
+    source.verify(package.path())?;
     let unpack = tempfile::tempdir()?;
     let mut build =
         inspect(package.path(), unpack.path()).context("inspecting downloaded package")?;
-    if build.arch != "amd64" {
-        bail!("upstream package is not amd64");
+    ensure!(
+        build.arch == "amd64" && version_matches(&source.version, &build.version),
+        "package does not match upstream version or architecture"
+    );
+    build.source_url = Some(source.url.clone());
+    Ok(build)
+}
+
+fn admit(registry: &mut Registry, build: Build) -> Result<()> {
+    ensure!(
+        build.profiles.contains_key("native"),
+        "native profile changed; review the new file layout"
+    );
+    ensure!(
+        !registry
+            .builds
+            .iter()
+            .any(|b| b.version == build.version && b.sha256 != build.sha256),
+        "upstream reissued {} with a different digest; review required",
+        build.version
+    );
+    if let Some(old) = registry
+        .builds
+        .iter_mut()
+        .find(|b| b.sha256 == build.sha256)
+    {
+        let mut candidate = build;
+        let source = candidate.source_url.take();
+        candidate.source_url.clone_from(&old.source_url);
+        ensure!(
+            candidate == *old,
+            "indexed metadata changed for an existing digest"
+        );
+        old.source_url = source;
+        return Ok(());
     }
-    if !version_matches(&expected_version, &build.version) {
-        bail!("package version differs from upstream configuration");
+    if !registry.builds.is_empty() {
+        let current = &registry.resolve("latest")?.version;
+        ensure!(
+            version_key(&build.version)? > version_key(current)?,
+            "upstream version regressed"
+        );
     }
-    if config(&agent)? != (url.clone(), expected_version) {
-        bail!("upstream configuration changed during discovery");
-    }
-    build.source_url = Some(url);
-    build.demo = false;
+    merge(registry, build)
+}
+
+fn version_key(version: &str) -> Result<Vec<u32>> {
+    lqpm_core::validate_version(version)?;
+    Ok(version
+        .split(['.', '-'])
+        .map(str::parse)
+        .collect::<Result<_, _>>()?)
+}
+
+fn discover(output: &Path, refresh: bool) -> Result<()> {
     let mut registry = load(output)?;
-    merge(&mut registry, build)?;
+    let agent = agent();
+    let release = config(&agent)?;
+    if !refresh && registry.builds.iter().any(|b| release.matches(b)) {
+        eprintln!("{} already indexed", release.version);
+        return Ok(());
+    }
+    let build = match download(&agent, &release.primary()) {
+        Err(e)
+            if matches!(
+                e.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::Status(403 | 404, _))
+            ) =>
+        {
+            eprintln!("Primary URL unavailable ({e}); looking up the same Tencent build");
+            let source = release.alternate(|url| metadata(&agent, url))?;
+            download(&agent, &source)?
+        }
+        result => result?,
+    };
+    ensure!(
+        config(&agent)? == release,
+        "upstream configuration changed during discovery"
+    );
+    let hash = build.sha256.clone();
+    admit(&mut registry, build)?;
     save(output, &registry)?;
-    eprintln!("Observed upstream package metadata; this is not official authentication.");
+    println!("{hash}");
     Ok(())
 }
 
@@ -231,7 +328,7 @@ fn main() -> Result<()> {
             println!("valid: {} builds", registry.builds.len());
             Ok(())
         }
-        Command::Discover { output } => discover(&output),
+        Command::Discover { output, refresh } => discover(&output, refresh),
     }
 }
 
@@ -265,6 +362,39 @@ mod tests {
         assert!(version_matches("3.2.35-54395", "3.2.35-54395"));
         for expected in ["", "3.2.3", "3.2.35-543", "3.2.350"] {
             assert!(!version_matches(expected, "3.2.35-54395"));
+        }
+    }
+
+    #[test]
+    fn scheduled_import_preserves_published_builds() {
+        let make = |version: &str, hash: &str| Build {
+            version: version.into(),
+            arch: "amd64".into(),
+            sha256: hash.repeat(64),
+            size: 1,
+            source_url: None,
+            demo: false,
+            files: vec![],
+            profiles: [("native".into(), vec!["a".into()])].into(),
+        };
+        let mut registry = Registry::default();
+        admit(&mut registry, make("3.2.35-9", "a")).unwrap();
+        admit(&mut registry, make("3.2.35-10", "b")).unwrap();
+        admit(&mut registry, make("3.2.35-10", "b")).unwrap();
+        let saved = registry.builds.clone();
+        let mut missing = make("3.2.36-11", "d");
+        missing.profiles.clear();
+        for bad in [make("3.2.35-10", "c"), make("3.2.35-8", "e"), missing] {
+            assert!(admit(&mut registry, bad).is_err());
+            assert_eq!(registry.builds, saved);
+        }
+    }
+
+    #[test]
+    fn retry_only_transient_responses() {
+        for code in [403, 404, 408, 429, 500, 503] {
+            let error = ureq::Error::Status(code, ureq::Response::new(code, "test", "").unwrap());
+            assert_eq!(transient(&error.into()), code >= 408);
         }
     }
 

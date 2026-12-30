@@ -21,16 +21,12 @@ npm --prefix web ci --ignore-scripts
 npm --prefix web run dev
 ```
 
-## GitHub Actions
+## 自动维护
 
-从 `main` 手动运行 **Catalog sync**，检查产物 `catalog-candidate`。工作流从 `catalog` 读取已有索引，只有新增记录通过校验后才进入发布步骤。首次部署需先准备含 `index.json` 的 `catalog` 分支。
+**Catalog sync** 每 6 小时检查腾讯发布配置。新构建通过校验后自动写入 `catalog`。每 28 天重新下载当前构建，复核结果写入 `audit.json`。手动运行时勾选 `refresh` 可提前复验。
 
-以下仓库变量设为 `true` 时生效：
+直链返回 403 或 404 时，索引器在 Flathub 的 `com.qq.QQ` 清单历史中查找同一发布目录的腾讯地址，核对架构、完整版本、大小及 SHA-256。版本倒退、同号异包或 `native` 文件缺失会中止发布。连续三次维护失败后，机器人创建一个 Issue，恢复后自动关闭。
 
-| 变量 | 行为 |
-| --- | --- |
-| `ENABLE_UPSTREAM_SYNC` | 每日 04:23 UTC 检查上游 |
-| `PUBLISH_CATALOG` | 通过 `catalog` 环境的发布规则后提交变更 |
-| `DEPLOY_REGISTRY` | 索引更新后部署站点 |
+**站点**：在 Settings → Pages → Source 选择 GitHub Actions。下一轮同步自动部署，或立即运行 **Registry site**。部署失败后，即使索引没有变化，下一轮也会重试。
 
-在 Settings → Pages 选择 GitHub Actions 作为来源。首次部署和前端更新可从 `main` 手动运行 **Registry site**。
+主仓库默认启用维护。将 `ENABLE_UPSTREAM_SYNC`、`PUBLISH_CATALOG`、`DEPLOY_REGISTRY` 或 `MAINTENANCE_ISSUES` 设为 `false`，可分别暂停自动采集、索引发布、站点部署或告警。Fork 需先创建包含 `index.json` 的 `catalog` 分支，再将 `ENABLE_UPSTREAM_SYNC` 设为 `true`。

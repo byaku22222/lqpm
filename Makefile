@@ -6,6 +6,7 @@ check:
 	cargo test --workspace --locked
 	cargo build --workspace --locked
 	python3 tests/smoke.py
+	python3 -m unittest discover -s tests -p 'test_*.py'
 
 demo:
 	cargo build --locked -p lqpm-indexer
