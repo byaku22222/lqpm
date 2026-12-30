@@ -31,6 +31,14 @@ npm --prefix web run dev
 
 **站点**：在 Settings → Pages → Source 选择 GitHub Actions。下一轮同步自动部署，或立即运行 **Registry site**。部署失败后，即使索引没有变化，下一轮也会重试。
 
+每次构建站点都单独检测各版本的腾讯直链，结果写入 `api/v1/status.json`，不修改 `catalog`。本地检查：
+
+```sh
+python3 -m registry.probe --index index.json --output site/status.json
+```
+
+探测只请求前 72 字节，核对 DEB 文件头和总大小。连续两次返回相同的 403、404 或 410 才显示「不可用」。超时、限流、内容不符、检测记录超过 24 小时或来源地址变更时显示「未知」。检测只反映运行节点当时的连通性，不代替完整下载校验。
+
 主仓库默认启用维护。将 `ENABLE_UPSTREAM_SYNC`、`PUBLISH_CATALOG`、`DEPLOY_REGISTRY` 或 `MAINTENANCE_ISSUES` 设为 `false`，可分别暂停自动采集、索引发布、站点部署或告警。Fork 需先创建包含 `index.json` 的 `catalog` 分支，再将 `ENABLE_UPSTREAM_SYNC` 设为 `true`。
 
 ## DEB 备份

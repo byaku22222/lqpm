@@ -11,3 +11,4 @@ check:
 demo:
 	cargo build --locked -p lqpm-indexer
 	python3 fixtures/demo.py
+	python3 -m registry.probe --index web/public/api/v1/index.json --output web/public/api/v1/status.json

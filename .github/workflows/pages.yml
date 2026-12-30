@@ -4,7 +4,7 @@ on:
   workflow_call:
   push:
     branches: [main]
-    paths: ['web/**', '.github/workflows/pages.yml']
+    paths: ['web/**', 'registry/probe.py', '.github/workflows/pages.yml']
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
           ref: main
           persist-credentials: false
       - id: check
-        name: Compare published site with the current catalog and web sources
+        name: Probe the published catalog and compare the site revision
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -44,14 +44,20 @@ jobs:
             exit 0
           fi
           git fetch --no-tags --depth=1 origin refs/heads/catalog
-          revision=$(git rev-parse HEAD:web HEAD:.github/workflows/pages.yml FETCH_HEAD:index.json | sha256sum | cut -d' ' -f1)
+          mkdir -p web/public/api/v1
+          git show FETCH_HEAD:index.json >web/public/api/v1/index.json
+          python3 -m registry.probe --index web/public/api/v1/index.json --output web/public/api/v1/status.json
+          # Refresh the visible check time even when the package catalog is unchanged.
+          # Collapse identical probes within an hour (push plus Catalog sync).
+          revision=$({
+            git rev-parse HEAD:web HEAD:.github/workflows/pages.yml HEAD:registry/probe.py FETCH_HEAD:index.json
+            jq -cS '.checked_at |= .[0:13]' web/public/api/v1/status.json
+          } | sha256sum | cut -d' ' -f1)
           url=$(jq -r .html_url <<< "$site")
           if [[ "$(curl --proto '=https' --max-time 15 -fsS "${url%/}/revision.txt" || true)" == "$revision" ]]; then
             echo 'Published site is current.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          mkdir -p web/public/api/v1
-          git show FETCH_HEAD:index.json >web/public/api/v1/index.json
           printf '%s\n' "$revision" >web/public/revision.txt
           cargo run --locked -p lqpm-indexer -- check web/public/api/v1/index.json
           echo 'deploy=true' >> "$GITHUB_OUTPUT"

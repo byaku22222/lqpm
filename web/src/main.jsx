@@ -1,38 +1,40 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Masthead, useTerminal } from './terminal'
+import { bytes, count, ExportFiles } from './selection'
 import './style.css'
 
 const indexUrl = './api/v1/index.json'
 const projectUrl = 'https://github.com/byaku22222/lqpm'
-const bytes = (n) =>
-  n < 1024
-    ? `${n} B`
-    : n < 1048576
-      ? `${(n / 1024).toFixed(1)} KiB`
-      : `${(n / 1048576).toFixed(1)} MiB`
-const count = (n) => n.toLocaleString('en-US')
 const quote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`
 const selector = (b) =>
-  b.demo ? b.version : `${b.version}@${b.sha256.slice(0, 12)}`
+  b.demo ? b.version : `${b.version}@${b.sha256.slice(0, 12).toLowerCase()}`
 const isHash = (s) => typeof s === 'string' && /^[a-f\d]{64}$/i.test(s)
 const validBuild = (b) =>
   b &&
   typeof b.version === 'string' &&
   /^\d+\.\d+\.\d+-\d+$/.test(b.version) &&
+  b.version
+    .split(/[.-]/)
+    .every((n) => String(Number(n)) === n && Number(n) <= 0xffffffff) &&
   b.arch === 'amd64' &&
   isHash(b.sha256) &&
-  Number.isFinite(b.size) &&
+  Number.isSafeInteger(b.size) &&
+  b.size > 0 &&
   typeof b.demo === 'boolean' &&
   Array.isArray(b.files) &&
   b.files.every(
     (f) =>
       f &&
       typeof f.path === 'string' &&
-      Number.isFinite(f.size) &&
+      !/[\\\p{Cc}\p{Cs}]/u.test(f.path) &&
+      f.path.split('/').every((s) => s && s !== '.' && s !== '..') &&
+      Number.isSafeInteger(f.size) &&
+      f.size >= 0 &&
       isHash(f.sha256) &&
       typeof f.executable === 'boolean',
   ) &&
+  new Set(b.files.map((f) => f.path)).size === b.files.length &&
   Array.isArray(b.profiles?.full) &&
   (b.profiles.native === undefined || Array.isArray(b.profiles.native))
 
@@ -43,6 +45,17 @@ function safeSource(value) {
   } catch {
     return null
   }
+}
+
+function official(build) {
+  const url = safeSource(build.source_url)
+  return (
+    !build.demo &&
+    url?.origin === 'https://qqdl.gtimg.cn' &&
+    url.pathname.startsWith('/qqfile/') &&
+    url.pathname.endsWith('.deb') &&
+    !/[?#]/.test(url.href)
+  )
 }
 
 function backupUrl({ version, arch, sha256 }) {
@@ -84,6 +97,82 @@ function useRegistry() {
     return () => controller.abort()
   }, [attempt])
   return { builds, error, retry: () => setAttempt((n) => n + 1) }
+}
+
+// A probe is supplementary. Never wait for it to render a usable registry.
+function useProbe(enabled) {
+  const [probe, setProbe] = useState(null)
+  useEffect(() => {
+    if (!enabled) return
+    const controller = new AbortController()
+    let expiry
+    fetch('./api/v1/status.json', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (
+          controller.signal.aborted ||
+          data?.schema !== 1 ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(data.checked_at)
+        )
+          return
+        const time = Date.parse(data.checked_at)
+        const age = Date.now() - time
+        if (!Number.isFinite(time) || age < 0) return
+        const remaining = 86400000 - age
+        setProbe({ ...data, stale: remaining <= 0 })
+        if (remaining > 0) {
+          expiry = setTimeout(
+            () => setProbe({ ...data, stale: true }),
+            remaining,
+          )
+        }
+      })
+      .catch(() => {}) // Missing or malformed status is simply unknown.
+    return () => {
+      controller.abort()
+      clearTimeout(expiry)
+    }
+  }, [enabled])
+  return probe
+}
+
+function SourceStatus({ build, probe, detail = false }) {
+  if (!official(build)) return null
+  const record = probe?.builds?.[build.sha256.toLowerCase()]
+  const matches = record?.source_url === build.source_url
+  const status = matches && !probe.stale ? record.status : 'unknown'
+  const label =
+    status === 'available'
+      ? '可用'
+      : status === 'unavailable'
+        ? '不可用'
+        : '未知'
+  const checked = matches
+    ? new Date(probe.checked_at).toLocaleString('zh-CN', { hour12: false })
+    : ''
+  const title = matches
+    ? `检查于 ${checked}${Number.isInteger(record.http_status) ? ` · HTTP ${record.http_status}` : ''}${probe.stale ? ' · 已超过 24 小时' : ''}`
+    : '暂无该构建的官方源检查记录'
+  return (
+    <span className="source-status" title={title}>
+      <span
+        className={
+          status === 'available'
+            ? 'available'
+            : status === 'unavailable'
+              ? 'unavailable'
+              : ''
+        }
+      >
+        官方源{label}
+      </span>
+      {detail && checked && (
+        <time dateTime={probe.checked_at}>
+          {probe.stale ? '已过期' : '检查于'} {checked}
+        </time>
+      )}
+    </span>
+  )
 }
 
 function Copy({ value, label }) {
@@ -168,7 +257,7 @@ function Digest({ value, label }) {
   )
 }
 
-function Package({ build }) {
+function Package({ build, probe }) {
   const source = safeSource(build.source_url)
   return (
     <section className="package" aria-label="构建详情">
@@ -188,7 +277,7 @@ function Package({ build }) {
             >
               <span aria-hidden="true">↓</span> 下载 DEB
             </a>
-            {!build.demo && source.origin === 'https://qqdl.gtimg.cn' && (
+            {official(build) && (
               <a
                 className="backup"
                 href={backupUrl(build)}
@@ -216,31 +305,34 @@ function Package({ build }) {
         <span>
           组件 <b>{build.profiles.native?.length ? 'full / native' : 'full'}</b>
         </span>
+        <SourceStatus build={build} probe={probe} detail />
       </div>
       <Digest value={build.sha256} label="安装包" />
     </section>
   )
 }
 
-function Command({ label, value }) {
+function Command({ label, value, id }) {
   return (
-    <div className="command">
+    <div className="command" id={id}>
       <div>
         {label}
         <Copy value={value} label={`${label}命令`} />
       </div>
       <code>
-        {value
-          .split(/( +)/)
-          .map((part, i) =>
-            part.startsWith(' ') ? part : <span key={i}>{part}</span>,
-          )}
+        {value.length > 512
+          ? value
+          : value
+              .split(/( +)/)
+              .map((part, i) =>
+                part.startsWith(' ') ? part : <span key={i}>{part}</span>,
+              )}
       </code>
     </div>
   )
 }
 
-function Guide({ build, file }) {
+function Guide({ build, paths }) {
   const [offline, setOffline] = useState(false)
   const canDownload = !build.demo && !!safeSource(build.source_url)
   const local = offline || !canDownload
@@ -280,10 +372,15 @@ function Guide({ build, file }) {
         label="安装组件"
         value={`lqpm install ${version} ${mode} --profile ${build.profiles.native?.length ? 'native' : 'full'}`}
       />
-      {file && (
+      {paths.length > 0 && (
         <Command
+          id="get-command"
           label="导出所选文件"
-          value={`lqpm get ${version} ${quote(file.path)} ${mode}`}
+          value={
+            paths.length === 1 && !paths[0].startsWith('-')
+              ? `lqpm get ${version} ${quote(paths[0])} ${mode}`
+              : `lqpm get ${version} ${mode} -- ${paths.map(quote).join(' ')}`
+          }
         />
       )}
       <p className="hint">
@@ -293,116 +390,217 @@ function Guide({ build, file }) {
   )
 }
 
-const FileRow = React.memo(function FileRow({ file, active, select }) {
+const FileRow = React.memo(function FileRow({
+  file,
+  active,
+  select,
+  checked,
+  toggle,
+}) {
   return (
-    <button
-      className="file-row"
-      aria-pressed={active}
-      tabIndex={active ? 0 : -1}
-      onClick={() => select(file.path)}
-    >
-      <span className="path">
-        <span aria-hidden="true">{active ? '>' : ' '}</span>
-        {file.path}
-      </span>
-      <span>{bytes(file.size)}</span>
-      <span className={file.executable ? 'executable' : ''}>
-        {file.executable ? 'EXEC' : 'FILE'}
-      </span>
-    </button>
+    <div className="file-item">
+      <label className="file-check">
+        <input
+          type="checkbox"
+          aria-label={`选择 ${file.path}`}
+          checked={checked}
+          tabIndex={active ? 0 : -1}
+          onFocus={() => select(file.path)}
+          onChange={() => toggle(file.path)}
+        />
+      </label>
+      <button
+        className="file-row"
+        aria-pressed={active}
+        tabIndex={active ? 0 : -1}
+        onClick={() => select(file.path)}
+      >
+        <span className="path">
+          <span aria-hidden="true">{active ? '>' : ' '}</span>
+          {file.path}
+        </span>
+        <span>{bytes(file.size)}</span>
+        <span className={file.executable ? 'executable' : ''}>
+          {file.executable ? 'EXEC' : 'FILE'}
+        </span>
+      </button>
+    </div>
   )
 })
 
-function Files({
-  build,
-  query,
-  search,
-  file,
-  files,
-  select,
-  nativeOnly,
-  setNativeOnly,
-}) {
-  const native = build.profiles.native?.length || 0
-  const total = nativeOnly ? native : build.files.length
+// This subtree is keyed by the resolved build, including changes via version search.
+function BuildView({ build, probe }) {
+  const [query, search] = useState('')
+  const [active, select] = useState('')
+  const [nativeOnly, setNativeOnly] = useState(false)
+  const [checked, setChecked] = useState(() => new Set())
+  const native = useMemo(() => new Set(build.profiles.native), [build])
+  const total = nativeOnly ? native.size : build.files.length
+  const files = useMemo(() => {
+    const text = query.trim().toLowerCase()
+    return build.files.filter(
+      (f) =>
+        (!nativeOnly || native.has(f.path)) &&
+        f.path.toLowerCase().includes(text),
+    )
+  }, [build, nativeOnly, native, query])
+  const file = files.find((f) => f.path === active) || files[0]
+  const selected = useMemo(
+    () => build.files.filter((f) => checked.has(f.path)),
+    [build, checked],
+  )
+  const size = selected.reduce((sum, f) => sum + f.size, 0)
+  const hidden =
+    selected.length - files.filter((f) => checked.has(f.path)).length
+  // Without checkmarks the preview remains the single export target.
+  const single = selected.length ? null : file
+  const paths = useMemo(
+    () => (single ? [single.path] : selected.map((f) => f.path)),
+    [single, selected],
+  )
+  const toggle = useCallback((path) => {
+    setChecked((prev) => {
+      const next = new Set(prev)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+  }, [])
+  function add(paths) {
+    setChecked((prev) => {
+      const next = new Set([...prev, ...paths])
+      return next.size === prev.size ? prev : next
+    })
+  }
   const table = useRef(null)
   useEffect(() => {
     table.current.scrollTop = 0
   }, [files])
   function navigate(e) {
-    if (!e.target.classList.contains('file-row')) return
+    const row = e.target.closest('.file-item')
+    if (!row) return
     const next = {
-      ArrowDown: e.target.nextElementSibling,
-      ArrowUp: e.target.previousElementSibling,
-      Home: e.currentTarget.querySelector('.file-row'),
+      ArrowDown: row.nextElementSibling,
+      ArrowUp: row.previousElementSibling,
+      Home: e.currentTarget.querySelector('.file-item'),
       End: e.currentTarget.lastElementChild,
     }[e.key]
-    if (!next?.classList?.contains('file-row')) return
+    if (!next?.classList?.contains('file-item')) return
     e.preventDefault()
-    next.focus({ preventScroll: true })
+    const target = next.querySelector(
+      e.target.type === 'checkbox' ? 'input' : '.file-row',
+    )
+    target.focus({ preventScroll: true })
     next.scrollIntoView({ block: 'nearest' })
-    next.click()
+    if (target.type !== 'checkbox') target.click()
   }
   return (
-    <Panel
-      title="文件浏览"
-      extra={
-        <span>
-          {count(files.length)} / {count(total)}
-        </span>
-      }
-      className="files"
-    >
-      <div className="files-tools">
-        <Search
-          name="搜索文件路径"
-          hint="搜索 /opt/QQ/ 下的文件"
-          shortcut="/"
-          value={query}
-          onChange={search}
-        />
-        <div className="segments" aria-label="文件集合">
-          <button
-            aria-pressed={!nativeOnly}
-            onClick={() => setNativeOnly(false)}
-          >
-            全部
-          </button>
-          <button
-            aria-pressed={nativeOnly}
-            disabled={!native}
-            onClick={() => setNativeOnly(true)}
-          >
-            native ({native})
-          </button>
-        </div>
-      </div>
-      <div className="file-table" ref={table} onKeyDown={navigate}>
-        <div className="table-head">
-          <span>文件路径</span>
-          <span>大小</span>
-          <span>类型</span>
-        </div>
-        {files.length ? (
-          files.map((f) => (
-            <FileRow
-              key={f.path}
-              file={f}
-              active={file === f}
-              select={select}
+    <>
+      <Guide build={build} paths={paths} />
+      <div className="column">
+        <Package build={build} probe={probe} />
+        <Panel
+          title="文件浏览"
+          extra={
+            <span>
+              {count(files.length)} / {count(total)}
+            </span>
+          }
+          className="files"
+        >
+          <div className="files-tools">
+            <Search
+              name="搜索文件路径"
+              hint="搜索 /opt/QQ/ 下的文件"
+              shortcut="/"
+              value={query}
+              onChange={(value) => {
+                search(value)
+                select('')
+              }}
             />
-          ))
-        ) : (
-          <p className="empty">没有匹配的文件路径</p>
-        )}
+            <div className="segments" aria-label="文件集合">
+              <button
+                aria-pressed={!nativeOnly}
+                onClick={() => {
+                  setNativeOnly(false)
+                  select('')
+                }}
+              >
+                全部
+              </button>
+              <button
+                aria-pressed={nativeOnly}
+                disabled={!native.size}
+                onClick={() => {
+                  setNativeOnly(true)
+                  select('')
+                }}
+              >
+                native ({native.size})
+              </button>
+            </div>
+          </div>
+          <div className="selection-bar">
+            <div>
+              <button
+                disabled={!files.length}
+                onClick={() => add(files.map((f) => f.path))}
+              >
+                全选筛选结果
+              </button>
+              <button disabled={!native.size} onClick={() => add(native)}>
+                选择 native
+              </button>
+              <button
+                disabled={!selected.length}
+                onClick={() => setChecked(new Set())}
+              >
+                清空选择
+              </button>
+            </div>
+            <a href="#export" aria-live="polite">
+              已选 {count(selected.length)} 项 · {bytes(size)}
+              {hidden > 0 && `（含 ${count(hidden)} 项未显示）`}
+              <span>导出 ↓</span>
+            </a>
+          </div>
+          <div className="file-table" ref={table} onKeyDown={navigate}>
+            <div className="table-head">
+              <span>文件路径</span>
+              <span>大小</span>
+              <span>类型</span>
+            </div>
+            {files.length ? (
+              files.map((f) => (
+                <FileRow
+                  key={f.path}
+                  file={f}
+                  active={file === f}
+                  select={select}
+                  checked={checked.has(f.path)}
+                  toggle={toggle}
+                />
+              ))
+            ) : (
+              <p className="empty">没有匹配的文件路径</p>
+            )}
+          </div>
+          {file && (
+            <div className="file-detail">
+              <code className="selected-path">/opt/QQ/{file.path}</code>
+              <Digest value={file.sha256} label="文件" />
+            </div>
+          )}
+        </Panel>
+        <ExportFiles
+          build={build}
+          paths={paths}
+          checked={selected.length}
+          official={official(build)}
+        />
       </div>
-      {file && (
-        <div className="file-detail">
-          <code className="selected-path">/opt/QQ/{file.path}</code>
-          <Digest value={file.sha256} label="文件" />
-        </div>
-      )}
-    </Panel>
+    </>
   )
 }
 
@@ -410,9 +608,7 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
   const [selected, setSelected] = useState('')
   const [versionQuery, setVersionQuery] = useState('')
   const [arch, setArch] = useState('all')
-  const [fileQuery, setFileQuery] = useState('')
-  const [activeFile, setActiveFile] = useState('')
-  const [nativeOnly, setNativeOnly] = useState(false)
+  const probe = useProbe(builds.some(official))
   const arches = [...new Set(builds.map((b) => b.arch))]
   const filtered = builds.filter(
     (b) =>
@@ -422,24 +618,6 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
       (arch === 'all' || b.arch === arch),
   )
   const current = filtered.find((b) => b.sha256 === selected) || filtered[0]
-  const native = nativeOnly && !!current?.profiles.native?.length
-  const files = useMemo(() => {
-    if (!current) return []
-    const selectedPaths = native && new Set(current.profiles.native)
-    const query = fileQuery.trim().toLowerCase()
-    return current.files.filter(
-      (file) =>
-        (!native || selectedPaths.has(file.path)) &&
-        file.path.toLowerCase().includes(query),
-    )
-  }, [current, fileQuery, native])
-  const file = files.find((f) => f.path === activeFile) || files[0]
-  function selectBuild(build) {
-    setSelected(build.sha256)
-    setFileQuery('')
-    setActiveFile('')
-    setNativeOnly(false)
-  }
   useEffect(() => {
     if (!builds.length) return
     function shortcut(e) {
@@ -448,7 +626,7 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
         e.altKey ||
         e.metaKey ||
         e.isComposing ||
-        /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)
+        e.target.matches('input:not([type="checkbox"]), select, textarea')
       )
         return
       const key = e.key.toUpperCase()
@@ -475,94 +653,74 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
     <>
       {masthead}
       <div className="catalog" id="catalog">
-        <div className="column">
-          <Panel
-            title="版本列表"
-            className="versions"
-            extra={
-              <select
-                className="arch"
-                value={arch}
-                onChange={(e) => setArch(e.target.value)}
-                aria-label="筛选架构"
-              >
-                <option value="all">全部架构</option>
-                {arches.map((a) => (
-                  <option key={a}>{a}</option>
-                ))}
-              </select>
-            }
-          >
-            <Search
-              name="搜索版本或架构"
-              hint="版本或 SHA-256"
-              shortcut="V"
-              value={versionQuery}
-              onChange={setVersionQuery}
-            />
-            <div className="build-list">
-              {filtered.length ? (
-                filtered.map((b) => (
-                  <button
-                    key={b.sha256}
-                    className="build-item"
-                    aria-pressed={current === b}
-                    onClick={() => selectBuild(b)}
-                  >
-                    <span className="pointer" aria-hidden="true">
-                      {current === b ? '>' : ' '}
-                    </span>
-                    <span>
-                      <strong>{b.version}</strong>
-                      <small>
-                        {b.arch} {b.sha256.slice(0, 10)}
-                      </small>
-                    </span>
+        <Panel
+          title="版本列表"
+          className="versions"
+          extra={
+            <select
+              className="arch"
+              value={arch}
+              onChange={(e) => setArch(e.target.value)}
+              aria-label="筛选架构"
+            >
+              <option value="all">全部架构</option>
+              {arches.map((a) => (
+                <option key={a}>{a}</option>
+              ))}
+            </select>
+          }
+        >
+          <Search
+            name="搜索版本或架构"
+            hint="版本或 SHA-256"
+            shortcut="V"
+            value={versionQuery}
+            onChange={setVersionQuery}
+          />
+          <div className="build-list">
+            {filtered.length ? (
+              filtered.map((b) => (
+                <button
+                  key={b.sha256}
+                  className="build-item"
+                  aria-pressed={current === b}
+                  onClick={() => setSelected(b.sha256)}
+                >
+                  <span className="pointer" aria-hidden="true">
+                    {current === b ? '>' : ' '}
+                  </span>
+                  <span>
+                    <strong>{b.version}</strong>
+                    <small>
+                      {b.arch} {b.sha256.slice(0, 10)}
+                    </small>
+                  </span>
+                  <span className="build-state">
                     {b.demo ? <em>示例</em> : b === builds[0] && <em>最新</em>}
-                  </button>
-                ))
-              ) : (
-                <p className="empty">无匹配版本</p>
-              )}
-            </div>
-          </Panel>
-          {current && <Guide build={current} file={file} />}
-        </div>
-        <div className="column">
-          {current ? (
-            <>
-              <Package build={current} />
-              <Files
-                build={current}
-                query={fileQuery}
-                search={(q) => {
-                  setFileQuery(q)
-                  setActiveFile('')
-                }}
-                file={file}
-                files={files}
-                select={setActiveFile}
-                nativeOnly={native}
-                setNativeOnly={(v) => {
-                  setNativeOnly(v)
-                  setActiveFile('')
-                }}
-              />
-            </>
-          ) : (
-            <div id="guide" className="state">
-              <p>未找到构建</p>
-              <button
-                onClick={() => {
-                  setArch('all')
-                  setVersionQuery('')
-                }}
-              >
-                [ 重置筛选 ]
-              </button>
-            </div>
-          )}
-        </div>
+                    <SourceStatus build={b} probe={probe} />
+                  </span>
+                </button>
+              ))
+            ) : (
+              <p className="empty">无匹配版本</p>
+            )}
+          </div>
+        </Panel>
+        {current ? (
+          <BuildView build={current} key={current.sha256} probe={probe} />
+        ) : (
+          <div id="guide" className="state">
+            <p>未找到构建</p>
+            <button
+              onClick={() => {
+                setArch('all')
+                setVersionQuery('')
+              }}
+            >
+              [ 重置筛选 ]
+            </button>
+          </div>
+        )}
       </div>
     </>
   )
