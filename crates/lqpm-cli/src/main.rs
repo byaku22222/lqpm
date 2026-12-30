@@ -6,6 +6,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod protocol;
+
 const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/byaku22222/lqpm/catalog/index.json";
 
 #[derive(Parser)]
@@ -68,13 +70,22 @@ enum Command {
         #[arg(long, value_parser=["native", "full"])]
         profile: Option<String>,
     },
-    /// Export one file without overwriting an existing path.
+    /// Export one file, or preserve paths in a new linuxqq-<version> directory.
     Get {
         version: String,
-        path: String,
-        #[arg(short, long)]
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+        /// Save a single file at this path instead of its basename.
+        #[arg(short, long, value_name = "FILE", conflicts_with = "output_dir")]
         output: Option<PathBuf>,
+        /// Preserve package paths in this new directory, even for one file.
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
     },
+    /// Confirm an lqpm:// link in an interactive terminal.
+    Open { uri: String },
+    /// Register the lqpm:// link handler for the current desktop user.
+    RegisterProtocol,
     /// Materialize a selected profile in the package store.
     Install {
         version: String,
@@ -167,6 +178,18 @@ impl Cli {
     }
 
     fn run(&self) -> Result<()> {
+        if matches!(
+            self.command,
+            Command::Open { .. } | Command::RegisterProtocol
+        ) {
+            ensure!(
+                !self.json,
+                "--json is not supported for desktop protocol commands"
+            );
+        }
+        if matches!(self.command, Command::RegisterProtocol) {
+            return protocol::register();
+        }
         let root = self.home.clone().map(Ok).unwrap_or_else(default_home)?;
         let store = Store::open(&root)?;
         let cwd = env::current_dir()?;
@@ -242,24 +265,55 @@ impl Cli {
             }
             Command::Get {
                 version,
-                path,
+                paths,
                 output,
+                output_dir,
             } => {
+                ensure!(
+                    output.is_none() || paths.len() == 1,
+                    "-o/--output requires exactly one file; use --output-dir for multiple files"
+                );
                 let r = self.catalog(&store)?;
                 let b = r.resolve(version)?;
-                b.file(path)?;
-                let dest = output
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(path.rsplit('/').next().unwrap_or(path)));
+                let batch = output_dir.is_some() || paths.len() > 1;
+                let dest = if batch {
+                    output_dir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(format!("linuxqq-{}", b.version)))
+                } else {
+                    let path = &paths[0];
+                    output
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(path.rsplit('/').next().unwrap_or(path)))
+                };
                 ensure!(
-                    !dest.try_exists()?,
-                    "output already exists: {}",
-                    dest.display()
+                    !self.json || dest.to_str().is_some(),
+                    "--json requires a UTF-8 output path"
                 );
+                ensure!(
+                    batch || !dest.as_os_str().as_encoded_bytes().ends_with(b"/"),
+                    "expected an output file, not a directory"
+                );
+                Store::check_export(b, paths, &dest)?;
                 fetch(b)?;
-                store.export(b, path, &dest)?;
-                self.path(&dest)?;
+                if batch {
+                    store.export_many(b, paths, &dest)?;
+                } else {
+                    store.export(b, &paths[0], &dest)?;
+                }
+                if batch && self.json {
+                    json(&serde_json::json!({
+                        "version": b.version,
+                        "sha256": b.sha256,
+                        "output_dir": dest,
+                        "files": paths,
+                    }))?;
+                } else {
+                    self.path(&dest)?;
+                }
             }
+            Command::Open { uri } => protocol::open(uri, &store, self.offline, self.max_download)?,
+            Command::RegisterProtocol => unreachable!(),
             Command::Install { version, profile } => {
                 let r = self.catalog(&store)?;
                 let b = r.resolve(version)?;
@@ -348,6 +402,27 @@ mod tests {
         Cli::command().debug_assert();
         assert!(Cli::try_parse_from(["lqpm", "sync"]).is_err());
         assert!(Cli::try_parse_from(["lqpm", "path", "--locked", "3.2.35"]).is_err());
+        assert!(Cli::try_parse_from(["lqpm", "get", "latest"]).is_err());
+        assert!(Cli::try_parse_from([
+            "lqpm",
+            "get",
+            "latest",
+            "qq",
+            "-o",
+            "out",
+            "--output-dir",
+            "dir"
+        ])
+        .is_err());
+        let cli =
+            Cli::try_parse_from(["lqpm", "get", "latest", "--remote", "--", "-o", "a b"]).unwrap();
+        assert!(cli.remote);
+        assert!(
+            matches!(cli.command, Command::Get { paths, output: None, .. } if paths == ["-o", "a b"])
+        );
+        let cli = Cli::try_parse_from(["lqpm", "open", "--", "--json"]).unwrap();
+        assert!(!cli.json);
+        assert!(matches!(cli.command, Command::Open { uri } if uri == "--json"));
     }
     #[test]
     fn transfer_limits() {

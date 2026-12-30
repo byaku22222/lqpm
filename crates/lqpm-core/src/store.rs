@@ -1,10 +1,13 @@
-use crate::{file_sha256, inspect, Build, FileRecord, Registry, MAX_PACKAGE_BYTES};
+use crate::{file_sha256, inspect, validate_path, Build, FileRecord, Registry, MAX_PACKAGE_BYTES};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use rustix::fs::{open, openat, renameat_with, statat, AtFlags, Mode, OFlags, RenameFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -222,19 +225,50 @@ impl Store {
         Ok(())
     }
 
+    /// Check all names and the output location before fetching a DEB. Export
+    /// repeats the checks because another process can claim the name meanwhile.
+    pub fn check_export(build: &Build, paths: &[String], dest: &Path) -> Result<()> {
+        export_records(build, paths)?;
+        Output::new(dest)?;
+        Ok(())
+    }
+
     pub fn export(&self, build: &Build, path: &str, output: &Path) -> Result<()> {
         build.validate()?;
         let file = build.file(path)?;
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let temp = NamedTempFile::new_in(parent)?;
-        copy_record(&self.cache(build).join("tree"), file, temp.path())?;
-        temp.persist_noclobber(output)
+        ensure!(
+            !output.as_os_str().as_encoded_bytes().ends_with(b"/"),
+            "expected an output file, not a directory"
+        );
+        let out = Output::new(output)?;
+        let parent = fd_path(&out.parent);
+        let mut temp = NamedTempFile::new_in(&parent)?;
+        copy_record(&self.cache(build).join("tree"), file, temp.as_file_mut())?;
+        temp.persist_noclobber(parent.join(out.name))
             .map_err(|e| e.error)
             .with_context(|| format!("write {}", output.display()))?;
         Ok(())
+    }
+
+    /// Export a selection to a new directory, preserving paths relative to
+    /// opt/QQ. The parent must exist and may not contain symlinks.
+    pub fn export_many(&self, build: &Build, paths: &[String], dest: &Path) -> Result<()> {
+        let files = export_records(build, paths)?;
+        let out = Output::new(dest)?;
+        let stage = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(fd_path(&out.parent))?;
+        let stage_dir = open(stage.path(), dir_flags(), Mode::empty())?;
+        let tree = fd_path(&stage_dir).join("tree");
+        fs::create_dir(&tree)?;
+        let cache = self.cache(build).join("tree");
+        for file in files {
+            let path = tree.join(&file.path);
+            fs::create_dir_all(path.parent().context("missing parent")?)?;
+            copy_record(&cache, file, &mut File::create_new(path)?)?;
+        }
+        out.publish(&stage_dir)
+            .with_context(|| format!("publish {}", dest.display()))
     }
 
     fn target(&self, build: &Build, profile: &str) -> Result<PathBuf> {
@@ -254,7 +288,7 @@ impl Store {
         for file in build.select(profile)? {
             let dest = stage.path().join(&file.path);
             fs::create_dir_all(dest.parent().context("missing parent")?)?;
-            copy_record(&cache, file, &dest)?;
+            copy_record(&cache, file, &mut File::create_new(dest)?)?;
         }
         fs::create_dir_all(dir.parent().context("missing installation directory")?)?;
         if let Err(e) = fs::rename(stage.path(), &dir) {
@@ -297,6 +331,84 @@ impl Store {
         }
         ensure!(expected.is_empty(), "INTEGRITY_MISMATCH: missing entries");
         Ok(root)
+    }
+}
+
+fn export_records<'a>(build: &'a Build, paths: &[String]) -> Result<Vec<&'a FileRecord>> {
+    build.validate()?;
+    ensure!(!paths.is_empty(), "no files selected");
+    let index: HashMap<_, _> = build.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut selected = HashSet::new();
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        validate_path(path)?;
+        ensure!(selected.insert(path.as_str()), "duplicate file: {path}");
+        files.push(
+            *index
+                .get(path.as_str())
+                .with_context(|| format!("file not found: {path}"))?,
+        );
+    }
+    for path in paths {
+        for (slash, _) in path.match_indices('/') {
+            ensure!(
+                !selected.contains(&path[..slash]),
+                "file/directory conflict: {path}"
+            );
+        }
+    }
+    Ok(files)
+}
+
+fn dir_flags() -> OFlags {
+    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+// Pin each directory rather than checking a path and resolving it again later.
+fn directory(path: &Path) -> Result<OwnedFd> {
+    let mut dir = open(".", dir_flags(), Mode::empty())?;
+    for part in path.components() {
+        dir = openat(&dir, part.as_os_str(), dir_flags(), Mode::empty())?;
+    }
+    Ok(dir)
+}
+
+// Let path-based APIs operate relative to an already-open Linux directory.
+fn fd_path(dir: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+struct Output<'a> {
+    parent: OwnedFd,
+    name: &'a OsStr,
+}
+
+impl<'a> Output<'a> {
+    fn new(dest: &'a Path) -> Result<Self> {
+        ensure!(
+            !dest.as_os_str().as_encoded_bytes().ends_with(b"/."),
+            "expected a new output name"
+        );
+        let name = dest.file_name().context("expected a new output name")?;
+        let parent = directory(dest.parent().context("missing output parent")?)
+            .with_context(|| format!("open output parent without symlinks: {}", dest.display()))?;
+        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(Self { parent, name }),
+            Err(e) => Err(e.into()),
+            Ok(_) => bail!("output already exists: {}", dest.display()),
+        }
+    }
+
+    fn publish(&self, stage: &OwnedFd) -> Result<()> {
+        // A plain rename can replace an empty directory created during the copy.
+        renameat_with(
+            stage,
+            "tree",
+            &self.parent,
+            self.name,
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok(())
     }
 }
 
@@ -371,25 +483,37 @@ fn release_response(
     require_ok(get(&target)?)
 }
 
-fn regular(root: &Path, file: &FileRecord) -> Result<PathBuf> {
+fn regular(root: &Path, file: &FileRecord) -> Result<File> {
     let path = root.join(&file.path);
+    let dir = directory(path.parent().context("missing parent")?)?;
+    let src = File::from(
+        openat(
+            &dir,
+            path.file_name().context("missing file name")?,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open regular file: {}", file.path))?,
+    );
     ensure!(
-        path.canonicalize()
-            .with_context(|| format!("missing file: {}", file.path))?
-            == path
-            && fs::symlink_metadata(&path)?.is_file(),
+        src.metadata()?.is_file(),
         "expected a regular file: {}",
         file.path
     );
-    Ok(path)
+    Ok(src)
 }
 
 fn verified(root: &Path, file: &FileRecord, mode: bool) -> Result<()> {
-    let path = regular(root, file)?;
-    let meta = fs::metadata(&path)?;
+    verify_contents(&mut regular(root, file)?, file, mode)
+}
+
+fn verify_contents(reader: &mut File, file: &FileRecord, mode: bool) -> Result<()> {
+    let meta = reader.metadata()?;
+    let mut hash = Sha256::new();
     ensure!(
         meta.len() == file.size
-            && file_sha256(&path)? == file.sha256
+            && io::copy(&mut reader.take(file.size), &mut hash)? == file.size
+            && hex::encode(hash.finalize()) == file.sha256
             && (!mode || meta.permissions().mode() & 0o7777 == permissions(file)),
         "INTEGRITY_MISMATCH: {}",
         file.path
@@ -405,14 +529,17 @@ fn permissions(file: &FileRecord) -> u32 {
     }
 }
 
-fn copy_record(root: &Path, file: &FileRecord, dest: &Path) -> Result<()> {
+fn copy_record(root: &Path, file: &FileRecord, dest: &mut File) -> Result<()> {
     let src = regular(root, file)?;
     ensure!(
-        fs::copy(src, dest)? == file.size && file_sha256(dest)? == file.sha256,
+        src.metadata()?.len() == file.size
+            && io::copy(&mut src.take(file.size), dest)? == file.size,
         "INTEGRITY_MISMATCH: {}",
         file.path
     );
-    fs::set_permissions(dest, Permissions::from_mode(permissions(file)))?;
+    dest.rewind()?;
+    verify_contents(dest, file, false)?;
+    dest.set_permissions(Permissions::from_mode(permissions(file)))?;
     Ok(())
 }
 
@@ -426,12 +553,14 @@ mod tests {
 
     // An uncompressed synthetic DEB can be passed to ureq's string-based mock.
     fn package() -> (Build, String) {
-        fn tar(path: &str, contents: &[u8]) -> Vec<u8> {
+        fn tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
             let mut builder = tar::Builder::new(Vec::new());
-            let mut header = tar::Header::new_gnu();
-            header.set_size(contents.len() as u64);
-            header.set_mode(0o644);
-            builder.append_data(&mut header, path, contents).unwrap();
+            for &(path, contents) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(contents.len() as u64);
+                header.set_mode(0o644);
+                builder.append_data(&mut header, path, contents).unwrap();
+            }
             builder.into_inner().unwrap()
         }
         let mut deb = ar::Builder::new(Vec::new());
@@ -439,14 +568,17 @@ mod tests {
             ("debian-binary", b"2.0\n".to_vec()),
             (
                 "control.tar",
-                tar("control", b"Package: qq\nArchitecture: amd64\n"),
+                tar(&[("control", b"Package: qq\nArchitecture: amd64\n")]),
             ),
             (
                 "data.tar",
-                tar(
-                    "opt/QQ/resources/app/package.json",
-                    br#"{"version":"1.2.3-4"}"#,
-                ),
+                tar(&[
+                    (
+                        "opt/QQ/resources/app/package.json",
+                        br#"{"version":"1.2.3-4"}"#,
+                    ),
+                    ("opt/QQ/package.json", b"{}"),
+                ]),
             ),
         ] {
             let header = ar::Header::new(name.as_bytes().to_vec(), body.len() as u64);
@@ -468,6 +600,67 @@ mod tests {
         format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\n")
             .parse()
             .unwrap()
+    }
+
+    #[test]
+    fn export_many_keeps_identical_basenames_in_separate_directories() -> Result<()> {
+        let (build, body) = package();
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        let dest = root.path().join("batch");
+        let paths = [
+            "package.json".to_owned(),
+            "resources/app/package.json".to_owned(),
+        ];
+        Store::check_export(&build, &paths, &dest)?;
+        let mut response = Some(reply(200, &body));
+        store.fetch_with(&build, false, None, |_| Ok(response.take().unwrap()))?;
+        store.export_many(&build, &paths, &dest)?;
+        assert_eq!(fs::read(dest.join(&paths[0]))?, b"{}");
+        assert_eq!(fs::read(dest.join(&paths[1]))?, br#"{"version":"1.2.3-4"}"#);
+        assert!(store.export_many(&build, &paths, &dest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn export_rejects_empty_and_conflicting_selections_before_cache_access() -> Result<()> {
+        let (mut build, _) = package();
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        let dest = root.path().join("batch");
+        assert!(store
+            .export_many(&build, &[], &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("no files"));
+        build.files[0].path = "resources".into();
+        let paths = [
+            "resources/app/package.json".to_owned(),
+            "resources".to_owned(),
+        ];
+        build.profiles.insert("full".into(), paths.to_vec());
+        assert!(store
+            .export_many(&build, &paths, &dest)
+            .unwrap_err()
+            .to_string()
+            .contains("conflict"));
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_refuses_a_directory_created_after_preflight() -> Result<()> {
+        let root = TempDir::new()?;
+        let dest = root.path().join("batch");
+        let out = Output::new(&dest)?;
+        let stage = directory(root.path())?;
+        fs::create_dir(root.path().join("tree"))?;
+        fs::write(root.path().join("tree/file"), "verified")?;
+        fs::create_dir(&dest)?;
+        assert!(out.publish(&stage).is_err());
+        assert_eq!(fs::read_dir(&dest)?.count(), 0);
+        assert!(root.path().join("tree/file").is_file());
+        Ok(())
     }
 
     #[test]
