@@ -39,11 +39,15 @@ const validBuild = (b) =>
 function safeSource(value) {
   try {
     const url = new URL(value)
-    if (url.protocol === 'https:' && !url.username && !url.password)
-      return url.href
+    if (url.protocol === 'https:' && !url.username && !url.password) return url
   } catch {
     return null
   }
+}
+
+function backupUrl({ version, arch, sha256 }) {
+  const tag = `linuxqq-${version}-${arch}-${sha256.slice(0, 12)}`
+  return `${projectUrl}/releases/download/${tag}/linuxqq_${version}_${arch}.deb`
 }
 
 function useRegistry() {
@@ -174,15 +178,27 @@ function Package({ build }) {
           <span>{build.arch}</span>
         </div>
         {source ? (
-          <a
-            className="download"
-            href={source}
-            target="_blank"
-            rel="noreferrer"
-            title={source}
-          >
-            <span aria-hidden="true">↓</span> 下载 DEB
-          </a>
+          <div className="downloads">
+            <a
+              className="download"
+              href={source.href}
+              target="_blank"
+              rel="noreferrer"
+              title={source.href}
+            >
+              <span aria-hidden="true">↓</span> 下载 DEB
+            </a>
+            {!build.demo && source.origin === 'https://qqdl.gtimg.cn' && (
+              <a
+                className="backup"
+                href={backupUrl(build)}
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub 备份
+              </a>
+            )}
+          </div>
         ) : (
           <span className="dim">本地导入</span>
         )}

@@ -57,11 +57,13 @@ def validate_change(base, candidate):
         raise ValueError('conflicting build')
 
 
-def prepare(base, candidate, indexer, refresh, today):
+def prepare(base, candidate, indexer, refresh, today, keep_deb=False):
     candidate.mkdir(parents=True, exist_ok=True)
     index = candidate / 'index.json'
     index.write_bytes((base / 'index.json').read_bytes())
     cmd = [indexer, 'discover', '--output', index]
+    if keep_deb:
+        cmd += ['--keep-deb', candidate / 'verified.deb']
     recheck = refresh or due(base / 'audit.json', index, today)
     if recheck:
         cmd.append('--refresh')
@@ -88,11 +90,12 @@ if __name__ == '__main__':
     parser.add_argument('--candidate', type=Path, default=Path('candidate'))
     parser.add_argument('--indexer', type=Path, default=Path('target/release/lqpm-indexer'))
     parser.add_argument('--refresh', action='store_true')
+    parser.add_argument('--keep-deb', action='store_true')
     args = parser.parse_args()
     if args.mode == 'verify':
         validate_change(args.base, args.candidate)
     else:
-        changed = prepare(args.base, args.candidate, args.indexer, args.refresh, date.today())
+        changed = prepare(args.base, args.candidate, args.indexer, args.refresh, date.today(), args.keep_deb)
         result = f'changed={str(changed).lower()}'
         print(result)
         if 'GITHUB_OUTPUT' in os.environ:

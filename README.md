@@ -19,7 +19,7 @@ lqpm install 3.2.35 --remote --profile native
 lqpm path 3.2.35 --profile native --app-dir
 ```
 
-`--remote` 使用[公开索引](https://github.com/byaku22222/lqpm/tree/catalog)。首次获取文件需要下载对应的 DEB。已有安装包可直接导入：
+`--remote` 使用[公开索引](https://github.com/byaku22222/lqpm/tree/catalog)。首次获取文件需要下载完整 DEB。腾讯源不可用时，CLI 会尝试同一构建的 [GitHub Release 备份](https://github.com/byaku22222/lqpm/releases)。大小或 SHA-256 不符会中止安装。已有安装包可直接导入：
 
 ```sh
 lqpm import ./linuxqq.deb --offline

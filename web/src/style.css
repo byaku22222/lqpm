@@ -131,6 +131,7 @@ nav,
 .package-top,
 .version-title,
 .download,
+.backup,
 .files-tools,
 .search,
 .segments,
@@ -419,9 +420,12 @@ kbd {
 .file-row:focus-visible {
   outline-offset: -2px;
 }
+.package-top,
+.version-title {
+  flex-wrap: wrap;
+}
 .version-title {
   gap: 12px;
-  flex-wrap: wrap;
 }
 .version-title h2 {
   font-size: var(--title);
@@ -432,6 +436,21 @@ kbd {
 .version-title span {
   color: var(--muted);
 }
+.downloads {
+  display: flex;
+  gap: 8px;
+  white-space: nowrap;
+}
+.backup {
+  padding: 0 12px;
+  border: var(--hairline);
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+.backup:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
 .download {
   color: var(--bg);
   background: var(--accent);
@@ -439,7 +458,6 @@ kbd {
   gap: 8px;
   border-radius: var(--radius);
   font-weight: 600;
-  white-space: nowrap;
 }
 .download span {
   font: bold var(--heading)/1 var(--mono);
@@ -863,8 +881,10 @@ footer a {
   .version-title {
     gap: 4px 8px;
   }
-  .download {
+  .downloads {
     font-size: var(--small);
+  }
+  .download {
     gap: 4px;
   }
   .copy {

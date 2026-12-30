@@ -41,6 +41,9 @@ enum Command {
         /// Re-download and verify even when the published build matches the feed.
         #[arg(long)]
         refresh: bool,
+        /// Retain the original, admitted DEB for release archival.
+        #[arg(long)]
+        keep_deb: Option<PathBuf>,
     },
 }
 
@@ -164,7 +167,13 @@ fn retry<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 fn response(agent: &ureq::Agent, url: &str, limit: u64) -> Result<ureq::Response> {
-    let response = agent.get(url).set("Accept-Encoding", "identity").call()?;
+    let mut request = agent.get(url).set("Accept-Encoding", "identity");
+    if url.starts_with("https://api.github.com/") {
+        if let Ok(token) = std::env::var("LQPM_GITHUB_TOKEN") {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+    }
+    let response = request.call()?;
     if response.status() != 200 {
         bail!("unexpected HTTP status {}", response.status());
     }
@@ -209,7 +218,7 @@ fn version_matches(expected: &str, actual: &str) -> bool {
                 .is_some_and(|(series, _)| expected == series))
 }
 
-fn download(agent: &ureq::Agent, source: &Download) -> Result<Build> {
+fn download(agent: &ureq::Agent, source: &Download) -> Result<(Build, tempfile::NamedTempFile)> {
     let limit = source
         .pin
         .as_ref()
@@ -239,7 +248,7 @@ fn download(agent: &ureq::Agent, source: &Download) -> Result<Build> {
         "package does not match upstream version or architecture"
     );
     build.source_url = Some(source.url.clone());
-    Ok(build)
+    Ok((build, package))
 }
 
 fn admit(registry: &mut Registry, build: Build) -> Result<()> {
@@ -288,7 +297,7 @@ fn version_key(version: &str) -> Result<Vec<u32>> {
         .collect::<Result<_, _>>()?)
 }
 
-fn discover(output: &Path, refresh: bool) -> Result<()> {
+fn discover(output: &Path, refresh: bool, keep_deb: Option<&Path>) -> Result<()> {
     let mut registry = load(output)?;
     let agent = agent();
     let observed = config(&agent)?;
@@ -297,12 +306,12 @@ fn discover(output: &Path, refresh: bool) -> Result<()> {
         eprintln!("{} already indexed", release.version);
         return Ok(());
     }
-    let alternate = || -> Result<Build> {
+    let alternate = || {
         let source = release.alternate(|url| metadata(&agent, url))?;
         observed.corroborate(&source)?;
         download(&agent, &source)
     };
-    let build = if observed.pin.is_some() {
+    let (build, package) = if observed.pin.is_some() {
         eprintln!("Checking newer release {} against Flathub", release.version);
         alternate()?
     } else {
@@ -326,6 +335,11 @@ fn discover(output: &Path, refresh: bool) -> Result<()> {
     let hash = build.sha256.clone();
     admit(&mut registry, build)?;
     save(output, &registry)?;
+    if let Some(path) = keep_deb {
+        let mut dest = File::create_new(path).context("creating archive copy")?;
+        io::copy(&mut package.reopen()?, &mut dest).context("retaining verified DEB")?;
+        dest.sync_all()?;
+    }
     println!("{hash}");
     Ok(())
 }
@@ -345,7 +359,11 @@ fn main() -> Result<()> {
             println!("valid: {} builds", registry.builds.len());
             Ok(())
         }
-        Command::Discover { output, refresh } => discover(&output, refresh),
+        Command::Discover {
+            output,
+            refresh,
+            keep_deb,
+        } => discover(&output, refresh, keep_deb.as_deref()),
     }
 }
 
