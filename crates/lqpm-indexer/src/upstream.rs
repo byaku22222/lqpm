@@ -1,6 +1,6 @@
 use super::{https_url, version_matches};
 use anyhow::{bail, ensure, Context, Result};
-use lqpm_core::{file_sha256, validate_version, Build, MAX_PACKAGE_BYTES};
+use lqpm::{file_sha256, validate_version, Build, MAX_PACKAGE_BYTES};
 use serde_json::Value;
 use std::path::Path;
 

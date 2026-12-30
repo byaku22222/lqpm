@@ -1,5 +1,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use lqpm_core::{read_registry, validate_path, validate_version, Store, MAX_PACKAGE_BYTES};
+use lqpm::{
+    read_registry, validate_path, validate_version, Store, DEFAULT_INDEX, MAX_PACKAGE_BYTES,
+};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -145,7 +147,12 @@ fn prompt(message: &str) -> Result<String> {
     Ok(input)
 }
 
-fn export(request: Request<'_>, store: &Store, offline: bool, budget: Option<u64>) -> Result<()> {
+fn export(
+    request: Request<'_>,
+    open_store: impl FnOnce() -> Result<Store>,
+    offline: bool,
+    budget: Option<u64>,
+) -> Result<()> {
     let downloads = home()?.join("Downloads");
     let dest = destination(&downloads, &request)?;
     let selector = format!("{}@{}", request.version, request.sha256);
@@ -174,10 +181,11 @@ fn export(request: Request<'_>, store: &Store, offline: bool, budget: Option<u64
         downloads.canonicalize()? == downloads,
         "unsafe Downloads directory"
     );
+    let store = open_store()?;
     let registry = if offline {
         store.registry()?
     } else {
-        read_registry(super::DEFAULT_INDEX, false)?
+        read_registry(DEFAULT_INDEX, false)?
     };
     let build = registry.resolve(&selector)?;
     Store::check_export(build, &request.paths, &dest)?;
@@ -187,7 +195,12 @@ fn export(request: Request<'_>, store: &Store, offline: bool, budget: Option<u64
     Ok(())
 }
 
-pub(super) fn open(uri: &str, store: &Store, offline: bool, budget: Option<u64>) -> Result<()> {
+pub(super) fn open(
+    uri: &str,
+    open_store: impl FnOnce() -> Result<Store>,
+    offline: bool,
+    budget: Option<u64>,
+) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
     let result = parse(uri)
         .and_then(|request| {
@@ -195,7 +208,7 @@ pub(super) fn open(uri: &str, store: &Store, offline: bool, budget: Option<u64>)
                 interactive,
                 "lqpm open requires an interactive terminal (TTY) for confirmation"
             );
-            export(request, store, offline, budget)
+            export(request, open_store, offline, budget)
         })
         // Keep even nested registry and I/O diagnostics safe for a terminal.
         .map_err(|e| anyhow!("{}", format!("{e:#}").escape_debug()));

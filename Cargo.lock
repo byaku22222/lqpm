@@ -480,22 +480,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lqpm-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "lqpm-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lqpm-core"
+name = "lqpm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ar",
+ "clap",
  "flate2",
  "hex",
  "rustix",
@@ -517,7 +507,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "lqpm-core",
+ "lqpm",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",

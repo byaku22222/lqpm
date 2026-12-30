@@ -6,9 +6,12 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
+/// Supported registry and lock file schema version.
 pub const SCHEMA: u32 = 1;
+/// Maximum compressed DEB size accepted by the store.
 pub const MAX_PACKAGE_BYTES: u64 = 1 << 30;
 
+/// A regular file, identified by its path and SHA-256 digest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileRecord {
@@ -19,6 +22,7 @@ pub struct FileRecord {
     pub executable: bool,
 }
 
+/// One exact package. Reissues of the same version have distinct `sha256` values.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -32,6 +36,7 @@ pub struct Build {
     pub profiles: BTreeMap<String, Vec<String>>,
 }
 
+/// A versioned catalog returned by [`crate::read_registry`] or [`crate::Store::registry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
@@ -48,6 +53,7 @@ impl Default for Registry {
     }
 }
 
+/// Reject absolute paths, empty or dot segments, backslashes and control characters.
 pub fn validate_path(path: &str) -> Result<()> {
     ensure!(
         path.len() <= 4096
@@ -80,6 +86,7 @@ fn components(text: &str, count: usize) -> Result<Vec<u32>> {
         .collect()
 }
 
+/// Require a complete numeric version including the build number.
 pub fn validate_version(version: &str) -> Result<()> {
     components(version, 4).map(drop)
 }
@@ -93,6 +100,7 @@ fn digest_ok(s: &str) -> bool {
     s.len() == 64 && lower_hex(s)
 }
 
+/// Return the lowercase hexadecimal SHA-256 of a file.
 pub fn file_sha256(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     io::copy(&mut File::open(path)?, &mut hasher)?;
@@ -100,6 +108,7 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 }
 
 impl Build {
+    /// Validate the identity, paths and profile membership, without doing I/O.
     pub fn validate(&self) -> Result<()> {
         validate_version(&self.version)?;
         ensure!(
@@ -148,6 +157,7 @@ impl Build {
         Ok(())
     }
 
+    /// List a profile's records in manifest order.
     pub fn select(&self, profile: &str) -> Result<Vec<&FileRecord>> {
         let files = self
             .profiles
@@ -161,6 +171,7 @@ impl Build {
             .collect())
     }
 
+    /// Look up a path relative to `/opt/QQ`.
     pub fn file(&self, path: &str) -> Result<&FileRecord> {
         validate_path(path)?;
         self.files
@@ -171,6 +182,7 @@ impl Build {
 }
 
 impl Registry {
+    /// Check the schema, validate each build and reject duplicate digests.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema == SCHEMA,
@@ -221,7 +233,17 @@ impl Registry {
     }
 }
 
-/// Extract the regular files into an empty staging directory and describe that snapshot.
+pub(crate) fn native_paths() -> [String; 4] {
+    [
+        "libbugly.so",
+        "libcrbase.so",
+        "sharp-lib/libvips-cpp.so.42",
+        "wrapper.node",
+    ]
+    .map(|name| format!("resources/app/{name}"))
+}
+
+/// Extract regular files into an empty staging directory and describe that snapshot.
 pub fn inspect(deb: &Path, dest: &Path) -> Result<Build> {
     let size = fs::metadata(deb)?.len();
     ensure!(
@@ -233,13 +255,7 @@ pub fn inspect(deb: &Path, dest: &Path) -> Result<Build> {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let full: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
     let mut profiles = BTreeMap::new();
-    let native = [
-        "libbugly.so",
-        "libcrbase.so",
-        "sharp-lib/libvips-cpp.so.42",
-        "wrapper.node",
-    ]
-    .map(|name| format!("resources/app/{name}"));
+    let native = native_paths();
     if native.iter().all(|p| full.contains(p)) {
         profiles.insert("native".into(), native.to_vec());
     }

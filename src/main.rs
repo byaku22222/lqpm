@@ -1,14 +1,12 @@
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use lqpm_core::{read_registry, Build, Lock, Registry, Store};
+use lqpm::{read_registry, Build, Lock, Registry, Store, DEFAULT_INDEX};
 use serde::Serialize;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod protocol;
-
-const DEFAULT_INDEX: &str = "https://raw.githubusercontent.com/byaku22222/lqpm/catalog/index.json";
 
 #[derive(Parser)]
 #[command(
@@ -129,15 +127,6 @@ fn parse_budget(text: &str) -> Result<u64, String> {
         .ok_or_else(|| "expected bytes, KiB, MiB or GiB".into())
 }
 
-fn default_home() -> Result<PathBuf> {
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-        .context("set LQPM_HOME or HOME")?;
-    Ok(data.join("lqpm"))
-}
-
 fn json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -190,8 +179,16 @@ impl Cli {
         if matches!(self.command, Command::RegisterProtocol) {
             return protocol::register();
         }
-        let root = self.home.clone().map(Ok).unwrap_or_else(default_home)?;
-        let store = Store::open(&root)?;
+        // A rejected desktop request must not even create the package store.
+        let open_store = || {
+            self.home
+                .as_deref()
+                .map_or_else(Store::for_user, Store::open)
+        };
+        if let Command::Open { uri } = &self.command {
+            return protocol::open(uri, open_store, self.offline, self.max_download);
+        }
+        let store = open_store()?;
         let cwd = env::current_dir()?;
         let fetch = |b: &Build| store.fetch(b, self.offline, self.max_download);
         let report = |b: &Build| {
@@ -312,8 +309,7 @@ impl Cli {
                     self.path(&dest)?;
                 }
             }
-            Command::Open { uri } => protocol::open(uri, &store, self.offline, self.max_download)?,
-            Command::RegisterProtocol => unreachable!(),
+            Command::Open { .. } | Command::RegisterProtocol => unreachable!(),
             Command::Install { version, profile } => {
                 let r = self.catalog(&store)?;
                 let b = r.resolve(version)?;

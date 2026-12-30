@@ -20,6 +20,8 @@ jobs:
           node-version: 24
       - run: rustup default stable
       - run: make check demo
-      - run: npm ci --ignore-scripts && npm run build
+      - run: cargo test --locked -p lqpm --no-default-features
+      - run: cargo package --locked -p lqpm
+      - run: npm ci --ignore-scripts && npm test && npm run build
         working-directory: web
       - run: target/debug/lqpm-indexer check web/dist/api/v1/index.json

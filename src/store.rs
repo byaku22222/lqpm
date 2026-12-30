@@ -4,6 +4,7 @@ use rustix::fs::{open, openat, renameat_with, statat, AtFlags, Mode, OFlags, Ren
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek};
@@ -17,11 +18,14 @@ use url::Url;
 
 const MAX_INDEX_BYTES: u64 = 64 << 20;
 
+/// User-owned cache and versioned installations. Use the same store as the CLI
+/// with [`Store::for_user`] or an application-specific one with [`Store::open`].
 pub struct Store {
     root: PathBuf,
 }
 
-#[derive(Serialize)]
+/// Estimated bytes to transfer and install for a selection.
+#[derive(Debug, Serialize)]
 pub struct Plan {
     pub version: String,
     pub sha256: String,
@@ -63,6 +67,8 @@ fn require_ok(response: ureq::Response) -> Result<ureq::Response> {
     Ok(response)
 }
 
+/// Read and validate a trusted JSON catalog from disk or HTTPS (no redirects).
+/// Set `offline` to reject all URLs. To list the cache, use [`Store::registry`].
 pub fn read_registry(location: &str, offline: bool) -> Result<Registry> {
     let reader: Box<dyn Read> = if location.contains("://") {
         ensure!(!offline, "OFFLINE_MISS: registry requires network access");
@@ -83,6 +89,21 @@ pub fn read_registry(location: &str, offline: bool) -> Result<Registry> {
 }
 
 impl Store {
+    /// Share the CLI's store: `LQPM_HOME`, then `$XDG_DATA_HOME/lqpm`,
+    /// falling back to `$HOME/.local/share/lqpm`. Does not access the network.
+    pub fn for_user() -> Result<Self> {
+        if let Some(root) = env::var_os("LQPM_HOME") {
+            return Self::open(Path::new(&root));
+        }
+        let data = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+            .context("set LQPM_HOME or HOME")?;
+        Self::open(&data.join("lqpm"))
+    }
+
+    /// Open or create a store under a trusted directory.
     pub fn open(root: &Path) -> Result<Self> {
         ensure!(!root.as_os_str().is_empty(), "empty package store path");
         fs::create_dir_all(root)?;
@@ -95,6 +116,7 @@ impl Store {
         self.root.join("packages").join(&build.sha256)
     }
 
+    /// Enumerate cached builds without consulting a remote registry.
     pub fn registry(&self) -> Result<Registry> {
         let mut registry = Registry::default();
         let packages = self.root.join("packages");
@@ -122,6 +144,7 @@ impl Store {
         Ok(registry)
     }
 
+    /// Inspect a local DEB and populate the cache without any network access.
     pub fn import(&self, deb: &Path) -> Result<Build> {
         let meta = fs::metadata(deb).with_context(|| format!("open {}", deb.display()))?;
         ensure!(
@@ -162,6 +185,7 @@ impl Store {
         Ok(build)
     }
 
+    /// Estimate costs without downloading or writing any files.
     pub fn plan(&self, build: &Build, files: &[&FileRecord]) -> Result<Plan> {
         build.validate()?;
         let (source, download_bytes) = if self.cache(build).is_dir() {
@@ -184,6 +208,9 @@ impl Store {
         })
     }
 
+    /// Populate a missing cache entry from the official source or its backup.
+    /// `budget` caps the DEB transfer in bytes. `offline` rejects cache misses.
+    /// Cached files are checked when they are exported or installed.
     pub fn fetch(&self, build: &Build, offline: bool, budget: Option<u64>) -> Result<()> {
         self.fetch_with(build, offline, budget, request)
     }
@@ -233,6 +260,7 @@ impl Store {
         Ok(())
     }
 
+    /// Verify and export one cached file to a new path without overwriting.
     pub fn export(&self, build: &Build, path: &str, output: &Path) -> Result<()> {
         build.validate()?;
         let file = build.file(path)?;
@@ -250,8 +278,9 @@ impl Store {
         Ok(())
     }
 
-    /// Export a selection to a new directory, preserving paths relative to
-    /// opt/QQ. The parent must exist and may not contain symlinks.
+    /// Atomically export cached files to a new directory, preserving paths
+    /// relative to `/opt/QQ`. The parent must exist and may not contain symlinks.
+    /// Requires Linux `/proc/self/fd` and `renameat2` with `RENAME_NOREPLACE`.
     pub fn export_many(&self, build: &Build, paths: &[String], dest: &Path) -> Result<()> {
         let files = export_records(build, paths)?;
         let out = Output::new(dest)?;
@@ -278,6 +307,28 @@ impl Store {
         Ok(self.root.join("installs").join(&build.sha256).join(id))
     }
 
+    /// Fetch and install the native profile, or verify the existing installation.
+    /// Returns its `resources/app` directory, not the package root. Network
+    /// policy and transfer limits work as in [`Store::fetch`].
+    pub fn ensure_native(
+        &self,
+        build: &Build,
+        offline: bool,
+        budget: Option<u64>,
+    ) -> Result<PathBuf> {
+        let native = build.select("native")?;
+        for path in crate::model::native_paths() {
+            ensure!(
+                native.iter().any(|f| f.path == path),
+                "native profile lacks {path}"
+            );
+        }
+        self.fetch(build, offline, budget)?;
+        Ok(self.install(build, "native")?.join("resources/app"))
+    }
+
+    /// Materialize a cached profile (`full` or `native`) and return its root.
+    /// Existing installations are verified rather than overwritten.
     pub fn install(&self, build: &Build, profile: &str) -> Result<PathBuf> {
         let dir = self.target(build, profile)?;
         if dir.try_exists()? {
@@ -300,6 +351,7 @@ impl Store {
         Ok(dir)
     }
 
+    /// Check installed paths, modes, sizes and digests and return the profile root.
     pub fn verify(&self, build: &Build, profile: &str) -> Result<PathBuf> {
         let root = self.target(build, profile)?;
         ensure!(
@@ -578,6 +630,13 @@ mod tests {
                         br#"{"version":"1.2.3-4"}"#,
                     ),
                     ("opt/QQ/package.json", b"{}"),
+                    ("opt/QQ/resources/app/libbugly.so", b"fixture"),
+                    ("opt/QQ/resources/app/libcrbase.so", b"fixture"),
+                    (
+                        "opt/QQ/resources/app/sharp-lib/libvips-cpp.so.42",
+                        b"fixture",
+                    ),
+                    ("opt/QQ/resources/app/wrapper.node", b"fixture"),
                 ]),
             ),
         ] {
@@ -600,6 +659,26 @@ mod tests {
         format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\n")
             .parse()
             .unwrap()
+    }
+
+    #[test]
+    fn native_api_reuses_verified_local_packages() -> Result<()> {
+        let (mut build, body) = package();
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        assert!(store.ensure_native(&build, true, None).is_err());
+        let file = root.path().join("package.deb");
+        fs::write(&file, body)?;
+        store.import(&file)?;
+        let app = store.ensure_native(&build, true, Some(0))?;
+        assert_eq!(app, store.verify(&build, "native")?.join("resources/app"));
+        assert_eq!(fs::read(app.join("wrapper.node"))?, b"fixture");
+        assert!(!app.join("package.json").exists());
+        fs::write(app.join("wrapper.node"), b"changed")?;
+        assert!(store.ensure_native(&build, true, None).is_err());
+        build.profiles.get_mut("native").unwrap().pop();
+        assert!(store.ensure_native(&build, true, None).is_err());
+        Ok(())
     }
 
     #[test]
@@ -638,7 +717,10 @@ mod tests {
             "resources/app/package.json".to_owned(),
             "resources".to_owned(),
         ];
-        build.profiles.insert("full".into(), paths.to_vec());
+        build.profiles.insert(
+            "full".into(),
+            build.files.iter().map(|f| f.path.clone()).collect(),
+        );
         assert!(store
             .export_many(&build, &paths, &dest)
             .unwrap_err()

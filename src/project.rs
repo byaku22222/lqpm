@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
 
+/// Version selector, architecture and profile from the `[linuxqq]` project table.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -20,7 +21,8 @@ struct Manifest {
     linuxqq: Request,
 }
 
-#[derive(Serialize, Deserialize)]
+/// A project request pinned to its complete build manifest, without source URLs.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lock {
     pub schema: u32,
@@ -36,6 +38,7 @@ fn request(dir: &Path) -> Result<Request> {
 }
 
 impl Lock {
+    /// Resolve `lqpm.toml` in `dir`, keeping an existing `lqpm.lock` unless updating.
     pub fn create(dir: &Path, registry: &Registry, update: bool) -> Result<Self> {
         let path = dir.join("lqpm.lock");
         if !update && path.try_exists()? {
@@ -63,6 +66,7 @@ impl Lock {
         Ok(lock)
     }
 
+    /// Validate `lqpm.lock` against `lqpm.toml` without network access.
     pub fn load(dir: &Path) -> Result<Self> {
         let lock: Self = serde_json::from_reader(
             fs::File::open(dir.join("lqpm.lock")).context("read lqpm.lock; run lqpm lock first")?,

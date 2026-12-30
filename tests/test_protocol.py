@@ -53,12 +53,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn(f'MimeType={args[2]};', entry)
 
     def test_only_export_after_confirmation(self):
-        self.cli('import', 'sample.deb', check=True, capture_output=True)
         result = self.cli('open', '--', self.uri, input=b'yes\n', capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'TTY', result.stderr)
         self.assertNotEqual(self.interactive(b''), 0)
         self.assertFalse(self.downloads.exists())
+        self.assertFalse((self.home / 'xdg').exists())
+        self.cli('import', 'sample.deb', check=True, capture_output=True)
         self.assertEqual(self.interactive(b'yes'), 0)
         dest = self.downloads / f'lqpm-{VERSION}-{self.digest[:12]}'
         self.assertEqual((dest / 'qq').read_bytes(), b'LQPM fixture\n')

@@ -2,7 +2,7 @@ mod upstream;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use lqpm_core::{inspect, Build, Registry, MAX_PACKAGE_BYTES};
+use lqpm::{inspect, Build, Registry, MAX_PACKAGE_BYTES};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -290,7 +290,7 @@ fn admit(registry: &mut Registry, build: Build) -> Result<()> {
 }
 
 fn version_key(version: &str) -> Result<Vec<u32>> {
-    lqpm_core::validate_version(version)?;
+    lqpm::validate_version(version)?;
     Ok(version
         .split(['.', '-'])
         .map(str::parse)
