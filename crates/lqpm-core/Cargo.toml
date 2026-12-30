@@ -1,0 +1,24 @@
+[package]
+name = "lqpm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local Linux QQ package store and version resolution"
+publish = false
+
+[dependencies]
+anyhow = "1"
+ar = "0.9"
+flate2 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+toml = "0.8"
+ureq = "2.12"
+url = "2"
+xz2 = "0.1"
+zstd = "0.13"

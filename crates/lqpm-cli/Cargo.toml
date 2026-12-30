@@ -1,0 +1,19 @@
+[package]
+name = "lqpm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Linux QQ Package Manager"
+publish = false
+
+[[bin]]
+name = "lqpm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+lqpm-core = { path = "../lqpm-core" }
+serde = "1"
+serde_json = "1"

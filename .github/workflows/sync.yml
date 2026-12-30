@@ -1,0 +1,80 @@
+name: Catalog sync
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.ENABLE_UPSTREAM_SYNC == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base: ${{ steps.prepare.outputs.base }}
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: prepare
+        run: |
+          git fetch --depth=1 --no-tags origin refs/heads/catalog
+          echo "base=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          mkdir candidate
+          git show FETCH_HEAD:index.json >candidate/index.json
+          cargo build --locked --release -p lqpm-indexer
+          target/release/lqpm-indexer check candidate/index.json
+      - run: target/release/lqpm-indexer discover --output candidate/index.json
+      - id: compare
+        run: |
+          target/release/lqpm-indexer check candidate/index.json
+          if ! git show FETCH_HEAD:index.json | cmp -s - candidate/index.json; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-candidate
+          path: candidate/index.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: candidate
+    if: needs.candidate.outputs.changed == 'true' && vars.PUBLISH_CATALOG == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment: catalog
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: catalog
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: catalog-candidate
+          path: candidate
+      - name: Publish metadata from the expected base
+        env:
+          BASE: ${{ needs.candidate.outputs.base }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE"
+          cp candidate/index.json index.json
+          git add -- index.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update Linux QQ catalog'
+          git push origin HEAD:refs/heads/catalog
+
+  pages:
+    needs: publish
+    if: vars.DEPLOY_REGISTRY == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

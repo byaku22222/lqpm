@@ -1,0 +1,315 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+pub const SCHEMA: u32 = 1;
+pub const MAX_PACKAGE_BYTES: u64 = 1 << 30;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileRecord {
+    /// POSIX path relative to opt/QQ.
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub version: String,
+    pub arch: String,
+    pub sha256: String,
+    pub size: u64,
+    pub source_url: Option<String>,
+    pub demo: bool,
+    pub files: Vec<FileRecord>,
+    pub profiles: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub schema: u32,
+    pub builds: Vec<Build>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            builds: Vec::new(),
+        }
+    }
+}
+
+pub fn validate_path(path: &str) -> Result<()> {
+    ensure!(
+        path.len() <= 4096
+            && !path.contains('\\')
+            && !path.chars().any(char::is_control)
+            && path
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255),
+        "invalid package path: {path:?}"
+    );
+    Ok(())
+}
+
+fn components(text: &str, count: usize) -> Result<Vec<u32>> {
+    let parts: Vec<_> = text.split(['.', '-']).collect();
+    ensure!(
+        parts.len() == count
+            && text.matches('.').count() == 2
+            && (count == 3 && !text.contains('-')
+                || count == 4 && text.rsplit_once('-').is_some_and(|(_, b)| !b.contains('.'))),
+        "expected a numerical version, got {text:?}"
+    );
+    parts
+        .iter()
+        .map(|s| {
+            let n = s.parse::<u32>().context("invalid version component")?;
+            ensure!(n.to_string() == *s, "invalid version component {s:?}");
+            Ok(n)
+        })
+        .collect()
+}
+
+pub fn validate_version(version: &str) -> Result<()> {
+    components(version, 4).map(drop)
+}
+
+fn lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn digest_ok(s: &str) -> bool {
+    s.len() == 64 && lower_hex(s)
+}
+
+pub fn file_sha256(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+impl Build {
+    pub fn validate(&self) -> Result<()> {
+        validate_version(&self.version)?;
+        ensure!(
+            self.arch == "amd64"
+                && digest_ok(&self.sha256)
+                && (1..=MAX_PACKAGE_BYTES).contains(&self.size),
+            "invalid package identity"
+        );
+        if let Some(source) = &self.source_url {
+            let url = url::Url::parse(source)?;
+            ensure!(
+                url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
+                "expected an HTTPS source"
+            );
+        }
+        let mut paths = HashSet::new();
+        for file in &self.files {
+            validate_path(&file.path)?;
+            ensure!(
+                digest_ok(&file.sha256) && paths.insert(file.path.as_str()),
+                "invalid or duplicate file: {}",
+                file.path
+            );
+        }
+        ensure!(
+            paths.contains("resources/app/package.json"),
+            "missing package metadata"
+        );
+        for (name, members) in &self.profiles {
+            ensure!(
+                matches!(name.as_str(), "full" | "native"),
+                "unknown profile: {name}"
+            );
+            let unique: HashSet<_> = members.iter().map(String::as_str).collect();
+            ensure!(
+                !members.is_empty() && unique.len() == members.len() && unique.is_subset(&paths),
+                "invalid profile: {name}"
+            );
+        }
+        ensure!(
+            self.profiles
+                .get("full")
+                .is_some_and(|v| v.len() == paths.len()),
+            "incomplete full profile"
+        );
+        Ok(())
+    }
+
+    pub fn select(&self, profile: &str) -> Result<Vec<&FileRecord>> {
+        let files = self
+            .profiles
+            .get(profile)
+            .with_context(|| format!("profile {profile:?} unavailable for {}", self.version))?;
+        let members: HashSet<_> = files.iter().collect();
+        Ok(self
+            .files
+            .iter()
+            .filter(|f| members.contains(&f.path))
+            .collect())
+    }
+
+    pub fn file(&self, path: &str) -> Result<&FileRecord> {
+        validate_path(path)?;
+        self.files
+            .iter()
+            .find(|f| f.path == path)
+            .with_context(|| format!("file not found: {path}"))
+    }
+}
+
+impl Registry {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema == SCHEMA,
+            "unsupported registry schema: {}",
+            self.schema
+        );
+        let mut known = HashSet::new();
+        for build in &self.builds {
+            build.validate()?;
+            ensure!(
+                known.insert(&build.sha256),
+                "duplicate package: {}",
+                build.sha256
+            );
+        }
+        Ok(())
+    }
+
+    /// Match a series, exact build or `latest`, optionally pinned with `@sha256-prefix`.
+    pub fn resolve(&self, selector: &str) -> Result<&Build> {
+        let (version, prefix) = match selector.split_once('@') {
+            Some((v, p)) if (8..=64).contains(&p.len()) && lower_hex(p) => (v, p),
+            Some(_) => bail!("expected 8–64 lowercase hex digits after @"),
+            None => (selector, ""),
+        };
+        let requested = match version {
+            "latest" => vec![],
+            s if s.contains('-') => components(s, 4)?,
+            s => components(s, 3)?,
+        };
+        let mut matches = Vec::new();
+        for build in &self.builds {
+            let key = components(&build.version, 4)?;
+            if key.starts_with(&requested) && build.sha256.starts_with(prefix) {
+                matches.push((key, build));
+            }
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        let (key, found) = matches
+            .pop()
+            .with_context(|| format!("no matching build: {selector}"))?;
+        ensure!(
+            !matches.last().is_some_and(|(other, _)| *other == key),
+            "AMBIGUOUS_BUILD: {} has multiple packages; specify VERSION@SHA256",
+            found.version
+        );
+        Ok(found)
+    }
+}
+
+/// Extract the regular files into an empty staging directory and describe that snapshot.
+pub fn inspect(deb: &Path, dest: &Path) -> Result<Build> {
+    let size = fs::metadata(deb)?.len();
+    ensure!(
+        (1..=MAX_PACKAGE_BYTES).contains(&size),
+        "invalid DEB size: {size}"
+    );
+    let sha256 = file_sha256(deb)?;
+    let (version, mut files) = crate::archive::extract_deb(deb, dest)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let full: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+    let mut profiles = BTreeMap::new();
+    let native = [
+        "libbugly.so",
+        "libcrbase.so",
+        "sharp-lib/libvips-cpp.so.42",
+        "wrapper.node",
+    ]
+    .map(|name| format!("resources/app/{name}"));
+    if native.iter().all(|p| full.contains(p)) {
+        profiles.insert("native".into(), native.to_vec());
+    }
+    profiles.insert("full".into(), full);
+    let build = Build {
+        version,
+        arch: "amd64".into(),
+        sha256,
+        size,
+        source_url: None,
+        demo: false,
+        files,
+        profiles,
+    };
+    build.validate()?;
+    Ok(build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_canonical() {
+        for bad in [
+            "", "../../x", "/root", "a//b", "a/b/..", "x\\y", "./lib", "a\nb",
+        ] {
+            assert!(validate_path(bad).is_err(), "{bad:?}");
+        }
+        validate_path("resources/app/中文 file").unwrap();
+    }
+
+    #[test]
+    fn reject_malformed_versions() {
+        for bad in [
+            "",
+            "3.2.35",
+            "3.2.35-01",
+            "3.2.35-1/..",
+            "3-2.35.1",
+            "3.2.35-+1",
+        ] {
+            assert!(validate_version(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn resolution_orders_numbers_and_preserves_reissues() {
+        let mut r = Registry::default();
+        for (v, h) in [
+            ("3.2.3-9", "a"),
+            ("3.2.3-10", "b"),
+            ("3.2.35-2", "c"),
+            ("3.2.35-2", "d"),
+        ] {
+            r.builds.push(Build {
+                version: v.into(),
+                sha256: h.repeat(64),
+                size: 1,
+                arch: "amd64".into(),
+                files: vec![],
+                profiles: BTreeMap::new(),
+                source_url: None,
+                demo: false,
+            });
+        }
+        assert_eq!(r.resolve("3.2.3").unwrap().version, "3.2.3-10");
+        assert!(r.resolve("latest").is_err());
+        assert!(r.resolve("3.2.35-2").is_err());
+        assert_eq!(r.resolve("3.2.35@dddddddd").unwrap().sha256, "d".repeat(64));
+        assert!(r.resolve("3.2.3-1").is_err());
+    }
+}
