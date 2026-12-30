@@ -106,14 +106,13 @@ function Copy({ value, label }) {
   )
 }
 
-function Panel({ title, tag, extra, children, className, id }) {
+function Panel({ title, extra, children, className, id }) {
   return (
     <section id={id} className={`panel ${className}`} aria-label={title}>
       <div className="legend">
         <h2>{title}</h2>
-        <span>{tag}</span>
+        {extra}
       </div>
-      {extra && <div className="legend end">{extra}</div>}
       {children}
     </section>
   )
@@ -168,10 +167,10 @@ function Digest({ value, label }) {
 function Package({ build }) {
   const source = safeSource(build.source_url)
   return (
-    <Panel title="构建详情" tag="PACKAGE" className="package">
+    <section className="package" aria-label="构建详情">
       <div className="package-top">
         <div className="version-title">
-          <h3>{build.version}</h3>
+          <h2>{build.version}</h2>
           <span>{build.arch}</span>
         </div>
         {source ? (
@@ -203,7 +202,7 @@ function Package({ build }) {
         </span>
       </div>
       <Digest value={build.sha256} label="安装包" />
-    </Panel>
+    </section>
   )
 }
 
@@ -232,19 +231,25 @@ function Guide({ build, file }) {
   const version = selector(build)
   const mode = local ? '--offline' : '--remote'
   return (
-    <Panel title="命令行" tag="CLI" id="guide" className="guide">
-      <div className="segments" aria-label="命令来源">
-        <button
-          aria-pressed={!local}
-          disabled={!canDownload}
-          onClick={() => setOffline(false)}
-        >
-          在线
-        </button>
-        <button aria-pressed={local} onClick={() => setOffline(true)}>
-          离线
-        </button>
-      </div>
+    <Panel
+      title="命令行"
+      id="guide"
+      className="guide"
+      extra={
+        <div className="segments" aria-label="命令来源">
+          <button
+            aria-pressed={!local}
+            disabled={!canDownload}
+            onClick={() => setOffline(false)}
+          >
+            在线
+          </button>
+          <button aria-pressed={local} onClick={() => setOffline(true)}>
+            离线
+          </button>
+        </div>
+      }
+    >
       {build.demo && (
         <Command
           label="生成示例"
@@ -325,7 +330,6 @@ function Files({
   return (
     <Panel
       title="文件浏览"
-      tag="FILES"
       extra={
         <span>
           {count(files.length)} / {count(total)}
@@ -386,7 +390,7 @@ function Files({
   )
 }
 
-const Catalog = React.memo(function Catalog({ builds }) {
+const Catalog = React.memo(function Catalog({ builds, moving, children }) {
   const [selected, setSelected] = useState('')
   const [versionQuery, setVersionQuery] = useState('')
   const [arch, setArch] = useState('all')
@@ -421,6 +425,7 @@ const Catalog = React.memo(function Catalog({ builds }) {
     setNativeOnly(false)
   }
   useEffect(() => {
+    if (!builds.length) return
     function shortcut(e) {
       if (
         e.ctrlKey ||
@@ -441,100 +446,109 @@ const Catalog = React.memo(function Catalog({ builds }) {
     }
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [])
+  }, [builds.length])
+  const masthead = <Masthead moving={moving} build={current} />
+  if (!builds.length)
+    return (
+      <>
+        {masthead}
+        {children}
+      </>
+    )
   return (
-    <div className="catalog" id="catalog">
-      <div className="column">
-        <Panel
-          title="版本列表"
-          tag="BUILDS"
-          className="versions"
-          extra={<span>{String(filtered.length).padStart(2, '0')}</span>}
-        >
-          <Search
-            name="搜索版本或架构"
-            hint="版本 / SHA-256"
-            shortcut="V"
-            value={versionQuery}
-            onChange={setVersionQuery}
-          />
-          <label className="arch">
-            架构
-            <select
-              value={arch}
-              onChange={(e) => setArch(e.target.value)}
-              aria-label="筛选架构"
-            >
-              <option value="all">全部架构</option>
-              {arches.map((a) => (
-                <option key={a}>{a}</option>
-              ))}
-            </select>
-          </label>
-          <div className="build-list">
-            {filtered.length ? (
-              filtered.map((b) => (
-                <button
-                  key={b.sha256}
-                  className="build-item"
-                  aria-pressed={current === b}
-                  onClick={() => selectBuild(b)}
-                >
-                  <span className="pointer" aria-hidden="true">
-                    {current === b ? '>' : ' '}
-                  </span>
-                  <span>
-                    <strong>{b.version}</strong>
-                    <small>
-                      {b.arch} / {b.sha256.slice(0, 10)}
-                    </small>
-                  </span>
-                  {b.demo ? <em>DEMO</em> : b === builds[0] && <em>LATEST</em>}
-                </button>
-              ))
-            ) : (
-              <p className="empty">无匹配版本</p>
-            )}
-          </div>
-        </Panel>
-        {current && <Guide build={current} file={file} />}
-      </div>
-      <div className="column">
-        {current ? (
-          <>
-            <Package build={current} />
-            <Files
-              build={current}
-              query={fileQuery}
-              search={(q) => {
-                setFileQuery(q)
-                setActiveFile('')
-              }}
-              file={file}
-              files={files}
-              select={setActiveFile}
-              nativeOnly={native}
-              setNativeOnly={(v) => {
-                setNativeOnly(v)
-                setActiveFile('')
-              }}
+    <>
+      {masthead}
+      <div className="catalog" id="catalog">
+        <div className="column">
+          <Panel
+            title="版本列表"
+            className="versions"
+            extra={
+              <select
+                className="arch"
+                value={arch}
+                onChange={(e) => setArch(e.target.value)}
+                aria-label="筛选架构"
+              >
+                <option value="all">全部架构</option>
+                {arches.map((a) => (
+                  <option key={a}>{a}</option>
+                ))}
+              </select>
+            }
+          >
+            <Search
+              name="搜索版本或架构"
+              hint="版本或 SHA-256"
+              shortcut="V"
+              value={versionQuery}
+              onChange={setVersionQuery}
             />
-          </>
-        ) : (
-          <div id="guide" className="state">
-            <p>未找到构建</p>
-            <button
-              onClick={() => {
-                setArch('all')
-                setVersionQuery('')
-              }}
-            >
-              [ 重置筛选 ]
-            </button>
-          </div>
-        )}
+            <div className="build-list">
+              {filtered.length ? (
+                filtered.map((b) => (
+                  <button
+                    key={b.sha256}
+                    className="build-item"
+                    aria-pressed={current === b}
+                    onClick={() => selectBuild(b)}
+                  >
+                    <span className="pointer" aria-hidden="true">
+                      {current === b ? '>' : ' '}
+                    </span>
+                    <span>
+                      <strong>{b.version}</strong>
+                      <small>
+                        {b.arch} {b.sha256.slice(0, 10)}
+                      </small>
+                    </span>
+                    {b.demo ? <em>示例</em> : b === builds[0] && <em>最新</em>}
+                  </button>
+                ))
+              ) : (
+                <p className="empty">无匹配版本</p>
+              )}
+            </div>
+          </Panel>
+          {current && <Guide build={current} file={file} />}
+        </div>
+        <div className="column">
+          {current ? (
+            <>
+              <Package build={current} />
+              <Files
+                build={current}
+                query={fileQuery}
+                search={(q) => {
+                  setFileQuery(q)
+                  setActiveFile('')
+                }}
+                file={file}
+                files={files}
+                select={setActiveFile}
+                nativeOnly={native}
+                setNativeOnly={(v) => {
+                  setNativeOnly(v)
+                  setActiveFile('')
+                }}
+              />
+            </>
+          ) : (
+            <div id="guide" className="state">
+              <p>未找到构建</p>
+              <button
+                onClick={() => {
+                  setArch('all')
+                  setVersionQuery('')
+                }}
+              >
+                [ 重置筛选 ]
+              </button>
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   )
 })
 
@@ -549,7 +563,7 @@ function App() {
       <header>
         <div className="wrap bar">
           <a href="#top" className="brand" aria-label="LQPM Registry 首页">
-            <b>&gt;_</b> LQPM <span>/ REGISTRY</span>
+            <b>&gt;_</b> LQPM <span>Registry</span>
           </a>
           <nav>
             {!!builds?.length && (
@@ -567,33 +581,29 @@ function App() {
         </div>
       </header>
       <main className="wrap">
-        <Masthead
-          moving={moving}
-          version={builds?.find((b) => !b.demo)?.version}
-        />
-        {error ? (
-          <div role="alert" className="state">
-            <p>[ERR] 索引加载失败：{error}</p>
-            <button onClick={retry}>[ 重新加载 ]</button>
-          </div>
-        ) : !builds ? (
-          <div className="state" role="status">
-            [ ... ] 正在读取索引
-          </div>
-        ) : !builds.length ? (
-          <div className="state">[ 0 ] 暂无构建记录</div>
-        ) : (
-          <Catalog builds={builds} />
-        )}
+        <Catalog builds={builds ?? []} moving={moving}>
+          {error ? (
+            <div role="alert" className="state">
+              <p>[ERR] 索引加载失败：{error}</p>
+              <button onClick={retry}>[ 重新加载 ]</button>
+            </div>
+          ) : !builds ? (
+            <div className="state" role="status">
+              [ ... ] 正在读取索引
+            </div>
+          ) : (
+            !builds.length && <div className="state">暂无构建记录</div>
+          )}
+        </Catalog>
       </main>
       <footer className="wrap">
         <span>
-          Linux QQ Package Manager <span className="dim">// 非官方项目</span>
+          Linux QQ Package Manager <span className="dim">非官方项目</span>
         </span>
         <div className="shortcuts">
           <kbd>V</kbd> 版本 <kbd>/</kbd> 文件 <kbd>Esc</kbd> 清空
         </div>
-        <a href="#top">[ TOP ↑ ]</a>
+        <a href="#top">返回顶部 ↑</a>
       </footer>
     </div>
   )
