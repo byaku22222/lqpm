@@ -10,6 +10,7 @@ on:
       - registry/maintain.py
       - registry/notify.py
       - registry/backup.py
+      - registry/native.py
   workflow_dispatch:
     inputs:
       refresh:

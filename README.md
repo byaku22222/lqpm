@@ -1,31 +1,47 @@
 # LQPM
 
-Linux QQ Package Manager 管理 Linux QQ 的 amd64 DEB，支持多版本安装、按文件导出和离线校验。
+Linux QQ Package Manager 管理 Linux QQ 的 amd64 安装包与原生运行集，支持多版本安装、按文件导出、离线校验和可复现部署。
+
+## 原生运行集
+
+每个构建的 GitHub Release 除完整 DEB 外，还托管独立的 native 运行集，适合只需要签名组件和依赖库的应用：
+
+```text
+https://github.com/byaku22222/lqpm/releases/download/linuxqq-<版本>-amd64-<摘要前12位>/
+  linuxqq_<版本>_amd64.deb
+  linuxqq_<版本>_amd64_native.tar.xz
+  linuxqq_<版本>_amd64_native.json
+```
+
+`native.tar.xz` 的根目录直接是 `resources/app` 的内容，包含 `wrapper.node`、`libbugly.so`、`libcrbase.so` 和 `sharp-lib/libvips-cpp.so.42`，不含其他文件。归档使用固定时间戳、属主、路径顺序和权限，可用 `native.json` 核对大小、SHA-256 与可执行位；客户端最终以公开目录的文件清单为准。
+
+安装 `native` profile 且本地没有可用包时，LQPM 优先下载这个运行集；资产尚未发布或不可用时回退到完整 DEB。两者都会校验每个文件的大小、SHA-256 和权限，不会执行包内脚本。
 
 ## 从网页提取文件
 
-在[版本目录](https://byaku22222.github.io/lqpm/)选择构建，查看官方源的最近检测结果。可以从腾讯或 [GitHub 备份](https://github.com/byaku22222/lqpm/releases)下载完整 DEB。
+在[版本目录](https://byaku22222.github.io/lqpm/)选择构建，查看官方源的最近检测结果。可以从腾讯或 [GitHub 备份](https://github.com/byaku22222/lqpm/releases)下载完整 DEB 或 native 运行集。
 
 勾选文件，或使用「全选筛选结果」「选择 native」。切换筛选条件会保留勾选，切换版本会清空。将对应的 DEB 拖入「导出文件」：单个文件按原名保存，多个文件打成 ZIP，保留 `/opt/QQ/` 下的相对路径。浏览器在本地核对原包和所选文件的 SHA-256，不上传安装包。
 
 ## 安装
 
-在 Linux 上准备稳定版 Rust、C 编译器和 `pkg-config`，从仓库根目录安装 CLI：
+在 Linux 上准备稳定版 Rust、C 编译器和 `pkg-config`，从 crates.io 或仓库根目录安装 CLI：
 
 ```sh
-cargo install --locked --path .
+cargo install lqpm --locked
 ```
 
 ## 使用
 
 ```sh
-lqpm list --remote
-lqpm plan 3.2.35 --remote --profile native
-lqpm install 3.2.35 --remote --profile native
+lqpm install 3.2.35 --profile native
 lqpm path 3.2.35 --profile native --app-dir
+lqpm verify 3.2.35 --profile native
 ```
 
-`--remote` 使用[公开索引](https://github.com/byaku22222/lqpm/tree/catalog)。首次获取文件需要下载完整 DEB。腾讯源不可用时，CLI 会尝试同一构建的 [GitHub Release 备份](https://github.com/byaku22222/lqpm/releases)。大小或 SHA-256 不符会中止安装。已有安装包可直接导入：
+默认的 `auto` 策略先查已安装和已缓存的数据，缺失时再查询[公开索引](https://github.com/byaku22222/lqpm/tree/catalog)。`--remote` 强制查询远端索引，`--offline` 禁止所有网络访问。`path` 和 `verify` 只解析已安装的 profile，因此导入一个更新的构建不会遮蔽已有安装。
+
+已有安装包可直接导入：
 
 ```sh
 lqpm import ./linuxqq.deb --offline
@@ -34,24 +50,85 @@ lqpm get latest resources/app/package.json -o ./package.json
 lqpm get latest resources/app/package.json resources/app/libbugly.so --output-dir ./export
 ```
 
-`-o` 仅用于单个文件。`--output-dir` 指向一个尚不存在的目录，父目录需已存在。多文件省略该参数时创建 `linuxqq-<完整版本>`；全部文件校验成功后才写出结果，不覆盖已有文件或目录。
+`-o` 仅用于单个文件。`--output-dir` 指向一个尚不存在的目录，父目录需已存在。多文件省略该参数时创建 `linuxqq-<完整版本>`；全部文件校验成功后才写出结果，不覆盖已有文件或目录。`get` 优先使用缓存或已安装目录中的文件，缺失时才下载完整 DEB。
 
 默认的 `full` 包含 `/opt/QQ` 下的常规文件。`native` 仅安装清单列出的原生组件，系统依赖由发行版提供。`LQPM_HOME` 指定本地存储目录。
 
+### 缓存与磁盘
+
+安装 profile 后可以指定保留策略：
+
+```sh
+lqpm install 3.2.35 --profile native --retain selected   # 只保留安装目录
+lqpm install 3.2.35 --profile native --retain archive    # 保留原始 DEB，可离线恢复
+lqpm install 3.2.35 --profile full                       # 默认保留完整缓存
+```
+
+`native` 默认使用 `selected`，常驻文件从约 783 MiB 降到约 166 MiB；`full` 默认保留完整解包目录。原始 DEB 和完整目录仍然只在需要时下载。
+
+### 修复与诊断
+
+```sh
+lqpm repair 3.2.35 --profile native
+lqpm doctor --json
+lqpm uninstall 3.2.35 --profile native
+```
+
+损坏的缓存目录或安装目录会被移入 `$LQPM_HOME/corrupt`，修复或重装时再重建。`doctor` 报告无法读取的构建清单和每个已安装 profile 的校验结果。单个损坏条目不会阻断其他健康版本。
+
+### 版本比较与更新
+
+```sh
+lqpm diff 3.2.35-54395 3.2.36-55723
+lqpm plan 3.2.35 --file qq --file resources/app/package.json
+lqpm outdated
+lqpm update --dry-run
+lqpm update --allow-downgrade
+```
+
+`diff` 和 `plan` 只读取目录中的文件清单，不下载安装包。`update` 默认拒绝降级，也拒绝把同版本号替换为不同摘要；只有显式传入 `--allow-downgrade` 才接受。
+
+### 下载控制
+
+```sh
+lqpm install 3.2.35 --profile native --retry 3 --timeout 300 --max-download 256MiB
+```
+
+下载失败会在同一来源上有限重试，支持基于完整摘要的断点续传；官方源不可用时再尝试对应 Release 备份。校验失败或取消不会继续尝试其他内容。`--no-resume` 禁用续传。`--json` 的错误对象包含 `error`、`code` 和 `retryable` 字段。
+
 ## 在 Rust 中使用
 
-库和 CLI 来自同一个包。只使用库时，禁用默认功能即可省去命令行解析依赖。以下示例假设两个仓库位于同一目录：
+库和 CLI 来自同一个包。只使用库时，禁用默认功能即可省去命令行解析依赖：
 
 ```toml
 [dependencies]
-lqpm = { path = "../lqpm", default-features = false }
+lqpm = { version = "0.2", default-features = false }
 ```
+
+推荐使用高层 `Manager`：
+
+```rust
+use lqpm::{Manager, Retention, SourcePolicy};
+
+fn native_dir() -> lqpm::Result<std::path::PathBuf> {
+    let manager = Manager::for_user()?.with_source_policy(SourcePolicy::Auto);
+    let installation = manager
+        .ensure("3.2.35")
+        .profile("native")
+        .retention(Retention::Selected)
+        .run()?;
+    Ok(installation.app_dir().to_path_buf())
+}
+```
+
+`Installation` 提供版本、摘要、profile、安装根目录、`app_dir`、来源、下载字节数和是否复用。`Manager` 还提供 `resolve`、`resolve_installed`、`verify`、`repair` 和 `remove`；`with_progress` 接收 `Progress` 事件，`cancel_token()` 可在另一线程请求取消。`Manager::open` 指定独立存储目录，`Manager::open_existing` 用于只读挂载。
+
+底层 `Store` API 仍然可用。例如完全离线时：
 
 ```rust
 use lqpm::{read_registry, Store, DEFAULT_INDEX};
-use std::path::PathBuf;
 
-fn native_dir() -> lqpm::Result<PathBuf> {
+fn native_dir() -> lqpm::Result<std::path::PathBuf> {
     let store = Store::for_user()?;
     let registry = read_registry(DEFAULT_INDEX, false)?;
     let build = registry.resolve("3.2.36-55723@68da7d61a079")?;
@@ -59,7 +136,7 @@ fn native_dir() -> lqpm::Result<PathBuf> {
 }
 ```
 
-返回值是已校验的 `resources/app` 路径。末两个参数分别控制离线模式和 DEB 下载上限（字节）。完全离线时改用 `store.registry()?`，并把 `ensure_native` 的第二个参数设为 `true`。库默认与 CLI 共享缓存；应用可用 `Store::open` 指定独立目录。所有操作均为同步调用，异步程序应在阻塞线程中执行。
+所有操作均为同步调用，异步程序应在阻塞线程中执行。`lqpm::error_json(&error)` 可把任意错误转换成带 `code` 和 `retryable` 的 JSON。
 
 ## 从网页打开本机 CLI
 
@@ -78,7 +155,7 @@ arch = "amd64"
 profile = "native"
 ```
 
-`lqpm lock` 将构建号、原包摘要和文件清单写入 `lqpm.lock`。提交这两份文件后，使用 `lqpm sync --locked --remote` 还原，使用 `lqpm verify --locked` 校验。缓存完整时可将 `--remote` 换为 `--offline`。
+`lqpm lock` 将构建号、原包摘要和文件清单写入 `lqpm.lock`。提交这两份文件后，使用 `lqpm sync --locked` 还原，使用 `lqpm verify --locked` 校验。同步只安装锁文件中的精确构建；缺少缓存时才会按来源策略联网补齐。多个进程可以同时使用同一个存储目录，构建级文件锁保证同一构建只写入一次。
 
 ## 开发
 

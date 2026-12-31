@@ -48,3 +48,20 @@ python3 -m registry.probe --index index.json --output site/status.json
 新构建复用索引器留存的原包。补档先请求腾讯，失效时可从 `soloxiaoye2022/QQ-Linux` 恢复已入库的构建。上传前核对大小和完整 SHA-256，GitHub 返回的附件摘要一致后才公开草稿。已有备份不重复下载，冲突时不覆盖。
 
 客户端仅在腾讯源连接失败或返回 403、404、408、410、429、5xx 时尝试备份。传输中断或校验失败不会再次下载。`--offline` 只使用本地数据。
+
+## native 运行集
+
+同一固定标签下还会发布两个 native 资产，资产名由 `registry/native.py` 的 `names(build)` 给出，固定下载地址由 `urls(build)` 给出：
+
+`https://github.com/byaku22222/lqpm/releases/download/linuxqq-版本-amd64-摘要前12位/linuxqq_版本_amd64_native.tar.xz`（`.json` 同路径）。
+
+native 资产和 DEB 一样只放在 Releases，不写入 Git 或 Pages。
+
+- `linuxqq_版本_amd64_native.tar.xz`：根目录直接是 `resources/app` 的内容，包含 `wrapper.node`、`libbugly.so`、`libcrbase.so`、`sharp-lib/libvips-cpp.so.42`，不带 `resources/app/` 前缀。使用确定性 USTAR（`mtime=0`、`uid/gid=0`、`uname/gname` 为空、按路径排序、只写常规文件，不含目录项和链接），模式按清单为 `0755` 或 `0644`，xz 固定 preset 6 与 CRC64 校验。
+- `linuxqq_版本_amd64_native.json`：schema 1，记录 `version`、`arch`、`deb_sha256`、`bundle{name,size,sha256}` 与按路径排序的 `files[{path,size,sha256,executable}]`，不含时间戳。
+
+清单只从 `catalog` 的 `Build.files` 读取；若存在 `native` profile 还会核对它与四个路径一致，不从 DEB 内元数据推导。生成入口是 `native.create(build, deb, output)`，校验已有 JSON 可用 `native.verify_manifest(build, data)`。生成时用标准库解析 ar 与 `tar.xz`、`tar.gz`、`tar.bz2` 或未压缩数据（Python 3.14+ 可用时支持 `tar.zst`，否则明确报错），严格核对四个文件的大小、SHA-256 和可执行位，拒绝路径穿越、重复项和链接。测试用 `fixtures/make_deb.py` 合成 DEB，不访问网络。
+
+备份流程在已发布或草稿 Release 缺少 native 资产时自动补发：候选 `verified.deb` 可用且摘要匹配时直接复用，否则从已发布 DEB 附件或腾讯/镜像恢复路径取得并校验。已有 DEB 和 native 资产且一致时只核对 Release 元数据，不下载 DEB 或 tar.xz，也不上传。上传前检查同名资产的大小和摘要，冲突拒绝覆盖；上传后以 GitHub API 返回的 `size`/`digest` 复核，草稿在 DEB 与 native 全部校验成功后才公开。
+
+客户端按固定 URL 使用 native 资产时，先核对 `native.json` 的 `deb_sha256` 与当前 DEB 摘要，再按 `bundle.sha256` 校验 `native.tar.xz`，最后按 `files` 校验解包后的四个文件。

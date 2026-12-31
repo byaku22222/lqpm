@@ -1,10 +1,17 @@
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use lqpm::{read_registry, Build, Lock, Registry, Store, DEFAULT_INDEX};
+use lqpm::{
+    compare_versions, diff_builds, error_json, read_registry, Build, DownloadPolicy, Lock, Manager,
+    Progress, Registry, Retention, SourcePolicy, Store, DEFAULT_INDEX,
+};
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
 
 mod protocol;
 
@@ -20,15 +27,24 @@ struct Cli {
     /// Select a trusted schema-1 index (file or HTTPS URL).
     #[arg(long, global = true, env = "LQPM_REGISTRY", value_name = "INDEX")]
     registry: Option<String>,
-    /// Use the published index unless a custom registry is configured.
+    /// Force a registry lookup instead of preferring local data.
     #[arg(long, global = true)]
     remote: bool,
     /// Prohibit network requests.
     #[arg(long, global=true, env="LQPM_OFFLINE", value_parser=clap::builder::BoolishValueParser::new())]
     offline: bool,
-    /// Limit the DEB transfer, e.g. 128MiB.
+    /// Limit the transfer, e.g. 128MiB.
     #[arg(long, global=true, value_parser=parse_budget, value_name="SIZE")]
     max_download: Option<u64>,
+    /// Number of download attempts per source.
+    #[arg(long, global=true, default_value_t=2, value_parser=clap::value_parser!(u32).range(1..=10))]
+    retry: u32,
+    /// Total download timeout in seconds.
+    #[arg(long, global = true, default_value_t = 600, value_name = "SECONDS")]
+    timeout: u64,
+    /// Do not resume an existing partial download.
+    #[arg(long, global = true)]
+    no_resume: bool,
     /// Emit machine-readable output.
     #[arg(long, global = true)]
     json: bool,
@@ -63,8 +79,8 @@ enum Command {
     /// Estimate transfer and output sizes without fetching a DEB.
     Plan {
         version: String,
-        #[arg(long, conflicts_with = "profile")]
-        file: Option<String>,
+        #[arg(long, conflicts_with = "profile", action = clap::ArgAction::Append)]
+        file: Vec<String>,
         #[arg(long, value_parser=["native", "full"])]
         profile: Option<String>,
     },
@@ -89,6 +105,9 @@ enum Command {
         version: String,
         #[arg(long, default_value="full", value_parser=["native", "full"])]
         profile: String,
+        /// Keep only installed files (`selected`), the DEB (`archive`) or both.
+        #[arg(long, value_parser=["full", "archive", "selected"])]
+        retain: Option<String>,
     },
     /// Verify and print the installation directory.
     Path {
@@ -99,10 +118,33 @@ enum Command {
     },
     /// Verify every file of an installed profile.
     Verify(Target),
+    /// Rebuild a damaged installation from local data or a download.
+    Repair {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Report cache problems and installation health.
+    Doctor,
+    /// Compare two builds using catalog digests.
+    Diff { old: String, new: String },
+    /// Remove an installed profile while keeping the package cache.
+    Uninstall {
+        #[command(flatten)]
+        target: Target,
+    },
     /// Resolve lqpm.toml and create lqpm.lock if absent.
     Lock,
     /// Resolve lqpm.toml again and replace the lock atomically.
-    Update,
+    Update {
+        /// Accept a downgrade or a same-version reissue.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Report the new resolution without writing lqpm.lock.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Report whether the locked build is behind the registry.
+    Outdated,
     /// Install exactly the build and profile recorded in lqpm.lock.
     Sync {
         #[arg(long, required = true)]
@@ -143,18 +185,132 @@ fn describe(build: &Build) {
     );
 }
 
+fn retention_for(profile: &str, requested: Option<&str>) -> Result<Retention> {
+    match requested {
+        Some(value) => Retention::parse(value),
+        None if profile == "native" => Ok(Retention::Selected),
+        None => Ok(Retention::FullTree),
+    }
+}
+
 impl Cli {
+    fn source_policy(&self) -> SourcePolicy {
+        if self.offline {
+            SourcePolicy::Offline
+        } else if self.remote {
+            SourcePolicy::Remote
+        } else {
+            SourcePolicy::Auto
+        }
+    }
+
+    fn download_policy(&self) -> DownloadPolicy {
+        DownloadPolicy {
+            offline: self.offline,
+            max_bytes: self.max_download,
+            max_attempts: self.retry,
+            total_timeout: Duration::from_secs(self.timeout),
+            resume: !self.no_resume,
+            ..DownloadPolicy::default()
+        }
+    }
+
+    fn manager(&self, store: &Store) -> Result<Manager> {
+        let mut manager = Manager::open(store.root())?
+            .with_registry(
+                self.registry
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_INDEX.to_owned()),
+            )
+            .with_source_policy(self.source_policy())
+            .with_download_policy(self.download_policy());
+        if !self.json {
+            let last = Arc::new(AtomicU64::new(0));
+            manager = manager.with_progress(move |event| match event {
+                Progress::Downloading { done, total } => {
+                    let Some(total) = total.filter(|n| *n > 0) else {
+                        return;
+                    };
+                    let percent = done.saturating_mul(100) / total;
+                    let bucket = percent / 10;
+                    if bucket > last.load(AtomicOrdering::Relaxed) {
+                        last.store(bucket, AtomicOrdering::Relaxed);
+                        eprintln!("lqpm: downloading {percent}%");
+                    }
+                }
+                Progress::Verifying => eprintln!("lqpm: verifying"),
+                Progress::Extracting => eprintln!("lqpm: extracting"),
+                Progress::Installing => eprintln!("lqpm: installing"),
+                Progress::Resolving | Progress::Ready => {}
+            });
+        }
+        Ok(manager)
+    }
+
     fn catalog(&self, store: &Store) -> Result<Registry> {
-        match &self.registry {
-            _ if self.remote => read_registry(
+        if self.remote {
+            return read_registry(
                 self.registry.as_deref().unwrap_or(DEFAULT_INDEX),
                 self.offline,
-            ),
-            Some(index) if !(self.offline && index.contains("://")) => {
-                read_registry(index, self.offline)
-            }
-            _ => store.registry(),
+            );
         }
+        if self.offline {
+            if let Some(index) = &self.registry {
+                if !index.contains("://") {
+                    return read_registry(index, true);
+                }
+            }
+            return store.registry();
+        }
+        if let Some(index) = &self.registry {
+            return read_registry(index, false);
+        }
+        read_registry(DEFAULT_INDEX, false)
+    }
+
+    fn local_registry(&self, store: &Store) -> Result<Registry> {
+        let mut builds = store.registry()?.builds;
+        for build in store.installed_builds()? {
+            if !builds.iter().any(|b| b.sha256 == build.sha256) {
+                builds.push(build);
+            }
+        }
+        builds.sort_by(|a, b| (&a.version, &a.sha256).cmp(&(&b.version, &b.sha256)));
+        let registry = Registry {
+            schema: lqpm::SCHEMA,
+            builds,
+        };
+        registry.validate()?;
+        Ok(registry)
+    }
+
+    fn resolve_build(&self, store: &Store, selector: &str) -> Result<Build> {
+        if self.remote {
+            return self.catalog(store)?.resolve(selector).cloned();
+        }
+        if let Ok(build) = self.local_registry(store)?.resolve(selector) {
+            return Ok(build.clone());
+        }
+        if self.offline {
+            if let Some(index) = &self.registry {
+                if !index.contains("://") {
+                    return read_registry(index, true)?.resolve(selector).cloned();
+                }
+            }
+            return self.local_registry(store)?.resolve(selector).cloned();
+        }
+        self.catalog(store)?.resolve(selector).cloned()
+    }
+
+    fn installed_target(&self, store: &Store, target: &Target) -> Result<(Build, String)> {
+        if target.locked {
+            let lock = Lock::load(&env::current_dir()?)?;
+            return Ok((lock.build, lock.request.profile));
+        }
+        let version = target.version.as_deref().context("missing version")?;
+        let profile = target.profile.clone().unwrap_or_else(|| "full".into());
+        let build = store.resolve_installed(version, &profile)?;
+        Ok((build, profile))
     }
 
     fn path(&self, path: &Path) -> Result<()> {
@@ -190,7 +346,6 @@ impl Cli {
         }
         let store = open_store()?;
         let cwd = env::current_dir()?;
-        let fetch = |b: &Build| store.fetch(b, self.offline, self.max_download);
         let report = |b: &Build| {
             if self.json {
                 json(b)
@@ -216,9 +371,8 @@ impl Cli {
                 }
             }
             Command::Info { version } => {
-                let r = self.catalog(&store)?;
-                let b = r.resolve(version)?;
-                report(b)?;
+                let b = self.resolve_build(&store, version)?;
+                report(&b)?;
                 if !self.json {
                     for (name, files) in &b.profiles {
                         println!("{name}\t{} files", files.len());
@@ -226,8 +380,7 @@ impl Cli {
                 }
             }
             Command::Files { version } => {
-                let r = self.catalog(&store)?;
-                let b = r.resolve(version)?;
+                let b = self.resolve_build(&store, version)?;
                 if self.json {
                     json(&b.files)?;
                 } else {
@@ -241,13 +394,17 @@ impl Cli {
                 file,
                 profile,
             } => {
-                let r = self.catalog(&store)?;
-                let b = r.resolve(version)?;
-                let files = match file {
-                    Some(name) => vec![b.file(name)?],
-                    None => b.select(profile.as_deref().unwrap_or("full"))?,
+                let b = self.resolve_build(&store, version)?;
+                let files = if file.is_empty() {
+                    b.select(profile.as_deref().unwrap_or("full"))?
+                } else {
+                    let mut selected = Vec::with_capacity(file.len());
+                    for name in file {
+                        selected.push(b.file(name)?);
+                    }
+                    selected
                 };
-                let plan = store.plan(b, &files)?;
+                let plan = store.plan(&b, &files)?;
                 if self.json {
                     json(&plan)?;
                 } else {
@@ -270,8 +427,7 @@ impl Cli {
                     output.is_none() || paths.len() == 1,
                     "-o/--output requires exactly one file; use --output-dir for multiple files"
                 );
-                let r = self.catalog(&store)?;
-                let b = r.resolve(version)?;
+                let b = self.resolve_build(&store, version)?;
                 let batch = output_dir.is_some() || paths.len() > 1;
                 let dest = if batch {
                     output_dir
@@ -291,12 +447,14 @@ impl Cli {
                     batch || !dest.as_os_str().as_encoded_bytes().ends_with(b"/"),
                     "expected an output file, not a directory"
                 );
-                Store::check_export(b, paths, &dest)?;
-                fetch(b)?;
+                Store::check_export(&b, paths, &dest)?;
+                if !store.has_export_source(&b, paths)? {
+                    store.fetch_with_policy(&b, &self.download_policy(), None, None)?;
+                }
                 if batch {
-                    store.export_many(b, paths, &dest)?;
+                    store.export_many(&b, paths, &dest)?;
                 } else {
-                    store.export(b, &paths[0], &dest)?;
+                    store.export(&b, &paths[0], &dest)?;
                 }
                 if batch && self.json {
                     json(&serde_json::json!({
@@ -310,57 +468,75 @@ impl Cli {
                 }
             }
             Command::Open { .. } | Command::RegisterProtocol => unreachable!(),
-            Command::Install { version, profile } => {
-                let r = self.catalog(&store)?;
-                let b = r.resolve(version)?;
-                b.select(profile)?;
-                fetch(b)?;
-                self.path(&store.install(b, profile)?)?;
+            Command::Install {
+                version,
+                profile,
+                retain,
+            } => {
+                let manager = self.manager(&store)?;
+                let retention = retention_for(profile, retain.as_deref())?;
+                let installed = manager
+                    .ensure(version)
+                    .profile(profile)
+                    .retention(retention)
+                    .run()?;
+                if self.json {
+                    json(&installed)?;
+                } else {
+                    self.path(installed.root())?;
+                }
             }
-            Command::Lock | Command::Update => {
-                let update = matches!(self.command, Command::Update);
-                let lock = if !update && cwd.join("lqpm.lock").try_exists()? {
+            Command::Lock => {
+                let lock = if cwd.join("lqpm.lock").try_exists()? {
                     Lock::load(&cwd)?
                 } else {
-                    Lock::create(&cwd, &self.catalog(&store)?, update)?
+                    Lock::create(&cwd, &self.catalog(&store)?, false)?
                 };
                 report(&lock.build)?;
             }
-            Command::Sync { .. } => {
-                let mut lock = Lock::load(&cwd)?;
-                if !self.offline
-                    && (self.remote || self.registry.is_some())
-                    && !store
-                        .registry()?
-                        .builds
-                        .iter()
-                        .any(|b| b.sha256 == lock.build.sha256)
-                {
-                    if let Some(record) = self
-                        .catalog(&store)?
-                        .builds
-                        .into_iter()
-                        .find(|b| b.sha256 == lock.build.sha256)
-                    {
-                        lock.build.source_url = record.source_url;
-                    }
+            Command::Update {
+                allow_downgrade,
+                dry_run,
+            } => {
+                let registry = self.catalog(&store)?;
+                let lock = if *dry_run {
+                    Lock::preview_update(&cwd, &registry, *allow_downgrade)?
+                } else {
+                    Lock::update(&cwd, &registry, *allow_downgrade)?
+                };
+                report(&lock.build)?;
+            }
+            Command::Outdated => {
+                let lock = Lock::load(&cwd)?;
+                let registry = self.catalog(&store)?;
+                let available = registry.resolve(&lock.request.version)?;
+                let outdated =
+                    compare_versions(&available.version, &lock.build.version)? == Ordering::Greater;
+                if self.json {
+                    json(&serde_json::json!({
+                        "locked": lock.build.version,
+                        "available": available.version,
+                        "outdated": outdated,
+                    }))?;
+                } else {
+                    println!("locked\t{}", lock.build.version);
+                    println!("available\t{}", available.version);
+                    println!("outdated\t{outdated}");
                 }
-                fetch(&lock.build)?;
-                self.path(&store.install(&lock.build, &lock.request.profile)?)?;
+            }
+            Command::Sync { .. } => {
+                let lock = Lock::load(&cwd)?;
+                let manager = self.manager(&store)?;
+                let retention = retention_for(&lock.request.profile, None)?;
+                let installed = manager
+                    .ensure_build(lock.build)
+                    .profile(&lock.request.profile)
+                    .retention(retention)
+                    .run()?;
+                self.path(installed.root())?;
             }
             Command::Path { target, .. } | Command::Verify(target) => {
-                let (build, profile) = if target.locked {
-                    let lock = Lock::load(&cwd)?;
-                    (lock.build, lock.request.profile)
-                } else {
-                    (
-                        store
-                            .registry()?
-                            .resolve(target.version.as_deref().context("missing version")?)?
-                            .clone(),
-                        target.profile.clone().unwrap_or_else(|| "full".into()),
-                    )
-                };
+                let (build, profile) = self.installed_target(&store, target)?;
                 let dir = store.verify(&build, &profile)?;
                 match self.command {
                     Command::Path { app_dir: true, .. } => self.path(&dir.join("resources/app"))?,
@@ -369,6 +545,108 @@ impl Cli {
                         &serde_json::json!({"version":build.version,"profile":profile,"verified":true}),
                     )?,
                     _ => println!("{} {profile}: OK", build.version),
+                }
+            }
+            Command::Repair { target } => {
+                let (build, profile) = match self.installed_target(&store, target) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if target.locked {
+                            return Err(error);
+                        }
+                        let version = target.version.as_deref().context("missing version")?;
+                        let profile = target.profile.clone().unwrap_or_else(|| "full".into());
+                        (self.resolve_build(&store, version)?, profile)
+                    }
+                };
+                let manager = self.manager(&store)?;
+                let installed = manager
+                    .ensure_build(build)
+                    .profile(&profile)
+                    .retention(Retention::FullTree)
+                    .bundle(false)
+                    .run()?;
+                self.path(installed.root())?;
+            }
+            Command::Doctor => {
+                let (_, issues) = store.scan()?;
+                let builds = store.installed_builds()?;
+                let mut rows = Vec::new();
+                for installed in store.installed()? {
+                    let (ok, message) = match builds.iter().find(|b| b.sha256 == installed.sha256) {
+                        Some(build) => match store.verify(build, &installed.profile) {
+                            Ok(_) => (true, None),
+                            Err(error) => (false, Some(format!("{error:#}"))),
+                        },
+                        None => (false, Some("missing build metadata".to_owned())),
+                    };
+                    rows.push(serde_json::json!({
+                        "version": installed.version,
+                        "sha256": installed.sha256,
+                        "profile": installed.profile,
+                        "path": installed.path,
+                        "ok": ok,
+                        "message": message,
+                    }));
+                }
+                if self.json {
+                    json(&serde_json::json!({
+                        "store": store.root(),
+                        "issues": issues,
+                        "installed": rows,
+                    }))?;
+                } else {
+                    println!("Store: {}", store.root().display());
+                    println!("cache issues: {}", issues.len());
+                    for issue in &issues {
+                        println!("[FAIL] {}\t{}", issue.path.display(), issue.message);
+                    }
+                    for row in &rows {
+                        let ok = row["ok"].as_bool().unwrap_or(false);
+                        println!(
+                            "[{}] {} {}",
+                            if ok { "OK" } else { "FAIL" },
+                            row["version"].as_str().unwrap_or(""),
+                            row["profile"].as_str().unwrap_or("")
+                        );
+                        if let Some(message) = row["message"].as_str() {
+                            println!("       {message}");
+                        }
+                    }
+                }
+            }
+            Command::Diff { old, new } => {
+                let old = self.resolve_build(&store, old)?;
+                let new = self.resolve_build(&store, new)?;
+                let diff = diff_builds(&old, &new);
+                if self.json {
+                    json(&diff)?;
+                } else {
+                    println!("Old: {} ({})", diff.old, diff.old_sha256);
+                    println!("New: {} ({})", diff.new, diff.new_sha256);
+                    println!("Added: {}", diff.files.added.len());
+                    println!("Removed: {}", diff.files.removed.len());
+                    println!("Modified: {}", diff.files.modified.len());
+                    println!("Unchanged: {}", diff.files.unchanged);
+                    for (name, profile) in &diff.profiles {
+                        println!(
+                            "{name}\t{}\t+{}\t-{}",
+                            profile.status, profile.added, profile.removed
+                        );
+                    }
+                }
+            }
+            Command::Uninstall { target } => {
+                let (build, profile) = self.installed_target(&store, target)?;
+                store.uninstall(&build, &profile)?;
+                if self.json {
+                    json(&serde_json::json!({
+                        "version": build.version,
+                        "profile": profile,
+                        "removed": true,
+                    }))?;
+                } else {
+                    println!("removed {} ({profile})", build.version);
                 }
             }
         }
@@ -380,7 +658,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(e) = cli.run() {
         if cli.json {
-            eprintln!("{}", serde_json::json!({"error":format!("{e:#}")}));
+            eprintln!("{}", error_json(&e));
         } else {
             eprintln!("lqpm: {e:#}");
         }
@@ -419,6 +697,17 @@ mod tests {
         let cli = Cli::try_parse_from(["lqpm", "open", "--", "--json"]).unwrap();
         assert!(!cli.json);
         assert!(matches!(cli.command, Command::Open { uri } if uri == "--json"));
+        let cli = Cli::try_parse_from([
+            "lqpm",
+            "plan",
+            "latest",
+            "--file",
+            "qq",
+            "--file",
+            "resources/app/package.json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Plan { file, .. } if file.len() == 2));
     }
     #[test]
     fn transfer_limits() {

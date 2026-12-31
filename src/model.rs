@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -89,6 +90,122 @@ fn components(text: &str, count: usize) -> Result<Vec<u32>> {
 /// Require a complete numeric version including the build number.
 pub fn validate_version(version: &str) -> Result<()> {
     components(version, 4).map(drop)
+}
+
+/// Numeric version key used to compare full build versions.
+pub fn version_key(version: &str) -> Result<Vec<u32>> {
+    components(version, 4)
+}
+
+/// Compare two full build versions numerically.
+pub fn compare_versions(left: &str, right: &str) -> Result<Ordering> {
+    Ok(version_key(left)?.cmp(&version_key(right)?))
+}
+
+/// File-level differences between two builds, computed from catalog digests.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+    pub unchanged: usize,
+}
+
+/// Profile membership change between two builds.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileDiff {
+    pub status: &'static str,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Result of comparing two builds without downloading either package.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildDiff {
+    pub old: String,
+    pub new: String,
+    pub old_sha256: String,
+    pub new_sha256: String,
+    pub files: FileDiff,
+    pub profiles: BTreeMap<String, ProfileDiff>,
+}
+
+/// Compare two validated builds by path, digest and profile membership.
+pub fn diff_builds(old: &Build, new: &Build) -> BuildDiff {
+    let old_files: std::collections::HashMap<&str, &FileRecord> =
+        old.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let new_files: std::collections::HashMap<&str, &FileRecord> =
+        new.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+    let mut unchanged = 0usize;
+    for (path, file) in &new_files {
+        match old_files.get(path) {
+            None => added.push((*path).to_owned()),
+            Some(previous)
+                if previous.sha256 != file.sha256 || previous.executable != file.executable =>
+            {
+                modified.push((*path).to_owned());
+            }
+            Some(_) => unchanged += 1,
+        }
+    }
+    for path in old_files.keys() {
+        if !new_files.contains_key(path) {
+            removed.push((*path).to_owned());
+        }
+    }
+    added.sort();
+    removed.sort();
+    modified.sort();
+    let mut profiles = BTreeMap::new();
+    let mut names: HashSet<&str> = old.profiles.keys().map(String::as_str).collect();
+    names.extend(new.profiles.keys().map(String::as_str));
+    for name in names {
+        let before: HashSet<&str> = old
+            .profiles
+            .get(name)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let after: HashSet<&str> = new
+            .profiles
+            .get(name)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let added_count = after.difference(&before).count();
+        let removed_count = before.difference(&after).count();
+        let status = if !old.profiles.contains_key(name) {
+            "added"
+        } else if !new.profiles.contains_key(name) {
+            "removed"
+        } else if added_count == 0 && removed_count == 0 {
+            "unchanged"
+        } else {
+            "changed"
+        };
+        profiles.insert(
+            name.to_owned(),
+            ProfileDiff {
+                status,
+                added: added_count,
+                removed: removed_count,
+            },
+        );
+    }
+    BuildDiff {
+        old: old.version.clone(),
+        new: new.version.clone(),
+        old_sha256: old.sha256.clone(),
+        new_sha256: new.sha256.clone(),
+        files: FileDiff {
+            added,
+            removed,
+            modified,
+            unchanged,
+        },
+        profiles,
+    }
 }
 
 fn lower_hex(s: &str) -> bool {
