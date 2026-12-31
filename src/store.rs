@@ -93,6 +93,76 @@ pub struct Plan {
     pub selected: Vec<String>,
 }
 
+/// Space usage and counts for one store.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreStats {
+    pub root: PathBuf,
+    pub packages: usize,
+    pub installed_builds: usize,
+    pub installed_profiles: usize,
+    pub cache_bytes: u64,
+    pub install_bytes: u64,
+    pub partial_bytes: u64,
+    pub corrupt_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+/// One cached package directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheEntry {
+    pub version: Option<String>,
+    pub sha256: String,
+    pub tree: bool,
+    pub deb: bool,
+    pub tree_bytes: u64,
+    pub deb_bytes: u64,
+    pub total_bytes: u64,
+    pub installed_profiles: usize,
+}
+
+/// One path removed or planned for removal.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovedEntry {
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub bytes: u64,
+}
+
+/// Result of `cache clean`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanReport {
+    pub dry_run: bool,
+    pub entries: Vec<RemovedEntry>,
+    pub freed_bytes: u64,
+}
+
+/// Result of `gc`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub entries: Vec<RemovedEntry>,
+    pub freed_bytes: u64,
+}
+
+/// State of the local registry snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistryStatus {
+    pub exists: bool,
+    pub path: PathBuf,
+    pub checked_at: Option<u64>,
+    pub age_seconds: Option<u64>,
+    pub source: Option<String>,
+    pub builds: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryMeta {
+    schema: u32,
+    checked_at: u64,
+    source: String,
+}
+
 struct BuildLock {
     _file: File,
 }
@@ -129,6 +199,44 @@ fn require_ok(response: ureq::Response) -> Result<ureq::Response> {
     Ok(response)
 }
 
+fn path_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_dir() {
+        fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| path_bytes(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0)
+    } else if meta.file_type().is_file() {
+        meta.len()
+    } else {
+        0
+    }
+}
+
+fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("missing parent directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, value)?;
+    writeln!(temp)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Read and validate a trusted JSON catalog from disk or HTTPS (no redirects).
 /// Set `offline` to reject all URLs. To list the cache, use [`Store::registry`].
 pub fn read_registry(location: &str, offline: bool) -> Result<Registry> {
@@ -151,18 +259,24 @@ pub fn read_registry(location: &str, offline: bool) -> Result<Registry> {
 }
 
 impl Store {
-    /// Share the CLI's store: `LQPM_HOME`, then `$XDG_DATA_HOME/lqpm`,
-    /// falling back to `$HOME/.local/share/lqpm`. Does not access the network.
-    pub fn for_user() -> Result<Self> {
+    /// Default user store directory: `LQPM_HOME`, then `$XDG_DATA_HOME/lqpm`,
+    /// falling back to `$HOME/.local/share/lqpm`.
+    pub fn user_root() -> Result<PathBuf> {
         if let Some(root) = env::var_os("LQPM_HOME") {
-            return Self::open(Path::new(&root));
+            return Ok(PathBuf::from(root));
         }
         let data = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
             .context("set LQPM_HOME or HOME")?;
-        Self::open(&data.join("lqpm"))
+        Ok(data.join("lqpm"))
+    }
+
+    /// Share the CLI's store: `LQPM_HOME`, then `$XDG_DATA_HOME/lqpm`,
+    /// falling back to `$HOME/.local/share/lqpm`. Does not access the network.
+    pub fn for_user() -> Result<Self> {
+        Self::open(&Self::user_root()?)
     }
 
     /// Open or create a store under a trusted directory.
@@ -194,6 +308,311 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Disk usage and counts for cache, installations and temporary data.
+    pub fn stats(&self) -> Result<StoreStats> {
+        let entries = self.cache_entries()?;
+        let packages = self.root.join("packages");
+        let reclaimable = entries
+            .iter()
+            .map(|entry| entry.tree_bytes + entry.deb_bytes)
+            .sum::<u64>()
+            + path_bytes(&self.root.join("partial"))
+            + path_bytes(&self.root.join("corrupt"));
+        Ok(StoreStats {
+            root: self.root.clone(),
+            packages: entries.len(),
+            installed_builds: self.installed_builds()?.len(),
+            installed_profiles: self.installed()?.len(),
+            cache_bytes: path_bytes(&packages),
+            install_bytes: path_bytes(&self.root.join("installs")),
+            partial_bytes: path_bytes(&self.root.join("partial")),
+            corrupt_bytes: path_bytes(&self.root.join("corrupt")),
+            reclaimable_bytes: reclaimable,
+        })
+    }
+
+    /// List cached package directories with their unpacked and archived sizes.
+    pub fn cache_entries(&self) -> Result<Vec<CacheEntry>> {
+        let packages = self.root.join("packages");
+        if !packages.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&packages)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let sha = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            let build = File::open(dir.join("build.json"))
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, Build>(file).ok())
+                .filter(|build| build.sha256 == sha);
+            let tree = dir.join("tree");
+            let deb = dir.join("package.deb");
+            let tree_bytes = if tree.is_dir() { path_bytes(&tree) } else { 0 };
+            let deb_bytes = if deb.is_file() {
+                fs::metadata(&deb).map(|meta| meta.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            let installed_profiles = build
+                .as_ref()
+                .map(|build| {
+                    self.installed_manifests(build)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            entries.push(CacheEntry {
+                version: build.as_ref().map(|build| build.version.clone()),
+                sha256: sha,
+                tree: tree.is_dir(),
+                deb: deb.is_file(),
+                tree_bytes,
+                deb_bytes,
+                total_bytes: path_bytes(&dir),
+                installed_profiles,
+            });
+        }
+        entries.sort_by(|a, b| (&a.version, &a.sha256).cmp(&(&b.version, &b.sha256)));
+        Ok(entries)
+    }
+
+    /// Remove unpacked trees and retained DEBs. Packages with no installed
+    /// profile are removed entirely; installed profiles keep their metadata.
+    pub fn clean_cache(&self, dry_run: bool) -> Result<CleanReport> {
+        let packages = self.root.join("packages");
+        let mut entries = Vec::new();
+        let mut freed_bytes = 0u64;
+        for entry in self.cache_entries()? {
+            let dir = packages.join(&entry.sha256);
+            if entry.installed_profiles == 0 {
+                let bytes = path_bytes(&dir);
+                if bytes > 0 {
+                    entries.push(RemovedEntry {
+                        path: dir.clone(),
+                        kind: "package",
+                        bytes,
+                    });
+                    freed_bytes += bytes;
+                }
+                if !dry_run && dir.try_exists()? {
+                    fs::remove_dir_all(&dir)?;
+                }
+                continue;
+            }
+            let tree = dir.join("tree");
+            if tree.is_dir() {
+                entries.push(RemovedEntry {
+                    path: tree.clone(),
+                    kind: "tree",
+                    bytes: entry.tree_bytes,
+                });
+                freed_bytes += entry.tree_bytes;
+                if !dry_run {
+                    fs::remove_dir_all(&tree)?;
+                }
+            }
+            let deb = dir.join("package.deb");
+            if deb.is_file() {
+                entries.push(RemovedEntry {
+                    path: deb.clone(),
+                    kind: "deb",
+                    bytes: entry.deb_bytes,
+                });
+                freed_bytes += entry.deb_bytes;
+                if !dry_run {
+                    fs::remove_file(&deb)?;
+                }
+            }
+        }
+        Ok(CleanReport {
+            dry_run,
+            entries,
+            freed_bytes,
+        })
+    }
+
+    /// Remove quarantined data, aborted partial downloads and orphan package
+    /// directories that have neither a valid manifest nor an installation.
+    pub fn gc(&self, dry_run: bool) -> Result<GcReport> {
+        let mut entries = Vec::new();
+        let mut freed_bytes = 0u64;
+        for (subdir, kind) in [("corrupt", "corrupt"), ("partial", "partial")] {
+            let dir = self.root.join(subdir);
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if kind == "partial" && !self.partial_is_idle(&entry.file_name()) {
+                    continue;
+                }
+                let bytes = path_bytes(&path);
+                entries.push(RemovedEntry {
+                    path: path.clone(),
+                    kind,
+                    bytes,
+                });
+                freed_bytes += bytes;
+                if !dry_run {
+                    let meta = fs::symlink_metadata(&path)?;
+                    if meta.file_type().is_dir() {
+                        fs::remove_dir_all(&path)?;
+                    } else {
+                        fs::remove_file(&path)?;
+                    }
+                }
+            }
+        }
+        let packages = self.root.join("packages");
+        if packages.is_dir() {
+            for entry in fs::read_dir(&packages)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let sha = entry.file_name().to_string_lossy().into_owned();
+                let dir = entry.path();
+                let valid = File::open(dir.join("build.json"))
+                    .ok()
+                    .and_then(|file| serde_json::from_reader::<_, Build>(file).ok())
+                    .is_some_and(|build| build.sha256 == sha);
+                let installed = self.root.join("installs").join(&sha).is_dir();
+                if valid || installed {
+                    continue;
+                }
+                let bytes = path_bytes(&dir);
+                entries.push(RemovedEntry {
+                    path: dir.clone(),
+                    kind: "orphan-package",
+                    bytes,
+                });
+                freed_bytes += bytes;
+                if !dry_run {
+                    fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
+        Ok(GcReport {
+            dry_run,
+            entries,
+            freed_bytes,
+        })
+    }
+
+    fn partial_is_idle(&self, name: &std::ffi::OsStr) -> bool {
+        let Some(name) = name.to_str() else {
+            return true;
+        };
+        let Some(base) = name.strip_suffix(".part") else {
+            return true;
+        };
+        let sha = base.strip_suffix(".native").unwrap_or(base);
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        let lock_path = self.root.join("locks").join(format!("{sha}.lock"));
+        if !lock_path.is_file() {
+            return true;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            return true;
+        };
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                let _ = flock(&file, FlockOperation::Unlock);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn registry_index_path(&self) -> PathBuf {
+        self.root.join("registry").join("index.json")
+    }
+
+    fn registry_meta_path(&self) -> PathBuf {
+        self.root.join("registry").join("meta.json")
+    }
+
+    /// Load the last successfully saved registry snapshot, if any.
+    pub fn cached_registry(&self) -> Result<Option<Registry>> {
+        let path = self.registry_index_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let location = path.to_str().context("registry path must be UTF-8")?;
+        Ok(Some(read_registry(location, true)?))
+    }
+
+    /// Persist a validated registry snapshot for offline resolution.
+    pub fn save_registry(&self, registry: &Registry, source: &str) -> Result<()> {
+        registry.validate()?;
+        write_json_atomic(&self.registry_index_path(), registry)?;
+        write_json_atomic(
+            &self.registry_meta_path(),
+            &RegistryMeta {
+                schema: crate::SCHEMA,
+                checked_at: now_seconds(),
+                source: source.to_owned(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Describe the local registry snapshot without network access.
+    pub fn registry_status(&self) -> Result<RegistryStatus> {
+        let path = self.registry_index_path();
+        let registry = self.cached_registry()?;
+        let meta = File::open(self.registry_meta_path())
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, RegistryMeta>(file).ok())
+            .filter(|meta| meta.schema == crate::SCHEMA);
+        let checked_at = meta.as_ref().map(|meta| meta.checked_at);
+        Ok(RegistryStatus {
+            exists: registry.is_some(),
+            path,
+            checked_at,
+            age_seconds: checked_at.map(|value| now_seconds().saturating_sub(value)),
+            source: meta.map(|meta| meta.source),
+            builds: registry.map(|registry| registry.builds.len()).unwrap_or(0),
+        })
+    }
+
+    /// Fetch a registry and save it as the local snapshot.
+    pub fn refresh_registry(&self, location: &str, offline: bool) -> Result<Registry> {
+        ensure!(
+            !offline,
+            "OFFLINE_MISS: registry refresh requires network access"
+        );
+        let registry = read_registry(location, offline)?;
+        self.save_registry(&registry, location)?;
+        Ok(registry)
+    }
+
+    /// Validate and save a local registry file as the snapshot.
+    pub fn import_registry(&self, path: &Path) -> Result<Registry> {
+        let location = path.to_str().context("registry path must be UTF-8")?;
+        let registry = read_registry(location, true)?;
+        self.save_registry(&registry, location)?;
+        Ok(registry)
+    }
+
+    /// Write the current snapshot to a new file without overwriting.
+    pub fn export_registry(&self, path: &Path) -> Result<Registry> {
+        let registry = self
+            .cached_registry()?
+            .context("no registry snapshot; run lqpm registry refresh")?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        serde_json::to_writer_pretty(&mut file, &registry)?;
+        writeln!(file)?;
+        Ok(registry)
     }
 
     fn cache(&self, build: &Build) -> PathBuf {
@@ -852,6 +1271,41 @@ impl Store {
         Ok(true)
     }
 
+    /// Like [`Store::has_export_source`], but never restores a missing tree
+    /// from a retained DEB. Suitable for read-only mounts.
+    pub fn has_export_source_without_restore(
+        &self,
+        build: &Build,
+        paths: &[String],
+    ) -> Result<bool> {
+        let files = export_records(build, paths)?;
+        let mut roots = Vec::new();
+        let tree = self.cache(build).join("tree");
+        if tree.is_dir() {
+            roots.push(tree);
+        }
+        for manifest in self.installed_manifests(build)? {
+            let root = self.install_root(&manifest.build, &manifest.files);
+            if root.is_dir() {
+                roots.push(root);
+            }
+        }
+        for file in files {
+            if self.find_source(&roots, file).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Return the verified local path of one file from cache or an installation.
+    pub fn source_path(&self, build: &Build, path: &str) -> Result<PathBuf> {
+        let file = build.file(path)?;
+        let roots = self.source_roots(build)?;
+        let root = self.find_source(&roots, file)?;
+        Ok(root.join(&file.path))
+    }
+
     fn source_roots(&self, build: &Build) -> Result<Vec<PathBuf>> {
         let mut roots = Vec::new();
         let tree = self.cache(build).join("tree");
@@ -1258,6 +1712,18 @@ impl Store {
             },
             retention,
         )
+    }
+
+    /// Install a profile from an already extracted tree laid out like `/opt/QQ`.
+    /// Every selected file is re-verified against the catalog before publishing.
+    pub fn install_from_tree(
+        &self,
+        build: &Build,
+        profile: &str,
+        tree: &Path,
+        retention: Retention,
+    ) -> Result<PathBuf> {
+        self.install_from(build, profile, |file| Ok(tree.join(&file.path)), retention)
     }
 
     /// Rebuild an installed profile from local cache or retained DEB.
@@ -2045,6 +2511,85 @@ mod tests {
             handle.join().unwrap()?;
         }
         store.verify(&build, "native")?;
+        Ok(())
+    }
+
+    #[test]
+    fn registry_snapshot_roundtrip() -> Result<()> {
+        let (build, _) = package();
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        assert!(store.cached_registry()?.is_none());
+        assert!(!store.registry_status()?.exists);
+        let registry = Registry {
+            schema: crate::SCHEMA,
+            builds: vec![build.clone()],
+        };
+        store.save_registry(&registry, "file:test")?;
+        let cached = store.cached_registry()?.unwrap();
+        assert_eq!(cached.builds.len(), 1);
+        let status = store.registry_status()?;
+        assert!(status.exists);
+        assert_eq!(status.builds, 1);
+        assert_eq!(status.source.as_deref(), Some("file:test"));
+        assert!(status.checked_at.is_some());
+        let out = root.path().join("export.json");
+        assert_eq!(store.export_registry(&out)?.builds.len(), 1);
+        assert!(store.export_registry(&out).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stats_and_cache_clean_preserve_installations() -> Result<()> {
+        let (build, body) = package();
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        let deb = root.path().join("package.deb");
+        fs::write(&deb, body)?;
+        store.import(&deb)?;
+        store.install_with_retention(&build, "native", Retention::Archive)?;
+        let stats = store.stats()?;
+        assert_eq!(stats.packages, 1);
+        assert_eq!(stats.installed_profiles, 1);
+        assert!(stats.cache_bytes > 0 && stats.install_bytes > 0);
+        let entries = store.cache_entries()?;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].deb && !entries[0].tree);
+        assert_eq!(entries[0].installed_profiles, 1);
+        let preview = store.clean_cache(true)?;
+        assert!(preview.freed_bytes > 0);
+        assert!(store.cache(&build).join("package.deb").is_file());
+        let report = store.clean_cache(false)?;
+        assert_eq!(report.freed_bytes, preview.freed_bytes);
+        assert!(!store.cache(&build).join("package.deb").exists());
+        assert!(store.cache(&build).join("build.json").is_file());
+        store.verify(&build, "native")?;
+        Ok(())
+    }
+
+    #[test]
+    fn gc_removes_only_reclaimable_entries() -> Result<()> {
+        let root = TempDir::new()?;
+        let store = Store::open(root.path())?;
+        let corrupt = root.path().join("corrupt/junk");
+        fs::create_dir_all(&corrupt)?;
+        fs::write(corrupt.join("data"), b"junk")?;
+        let partial = root.path().join("partial/a.part");
+        fs::create_dir_all(partial.parent().unwrap())?;
+        fs::write(&partial, b"part")?;
+        let orphan = root.path().join("packages").join("0".repeat(64));
+        fs::create_dir_all(&orphan)?;
+        fs::write(orphan.join("build.json"), b"bad")?;
+        let preview = store.gc(true)?;
+        assert_eq!(preview.entries.len(), 3);
+        assert!(preview.freed_bytes > 0);
+        assert!(corrupt.exists() && partial.exists() && orphan.exists());
+        let report = store.gc(false)?;
+        assert_eq!(report.freed_bytes, preview.freed_bytes);
+        assert!(!corrupt.exists());
+        assert!(!partial.exists());
+        assert!(!orphan.exists());
+        assert!(root.path().join("corrupt").is_dir());
         Ok(())
     }
 }

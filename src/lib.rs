@@ -38,6 +38,15 @@
 //! # Ok::<(), lqpm::Error>(())
 //! ```
 //!
+//! # Offline deployment and maintenance
+//!
+//! [`Store::save_registry`] and [`Manager`] keep a local catalog snapshot for
+//! offline resolution. [`create_bundle`] writes a deterministic tar.xz for one
+//! profile; [`verify_bundle`] checks it and [`extract_bundle`] prepares a tree
+//! for [`Store::install_from_tree`]. [`Store::open_existing`] and
+//! [`Manager::open_existing`] support read-only mounts, while [`Store::stats`],
+//! [`Store::clean_cache`] and [`Store::gc`] report and reclaim space.
+//!
 //! Only use trusted registries and local packages. A SHA-256 digest identifies
 //! content; it does not authenticate its publisher.
 
@@ -47,6 +56,7 @@ mod download;
 mod error;
 mod manager;
 mod model;
+mod portable;
 mod project;
 mod store;
 
@@ -60,8 +70,14 @@ pub use model::{
     version_key, Build, BuildDiff, FileDiff, FileRecord, ProfileDiff, Registry, MAX_PACKAGE_BYTES,
     SCHEMA,
 };
+pub use portable::{
+    create_bundle, extract_bundle, read_bundle_manifest, verify_bundle, PortableManifest,
+};
 pub use project::{Lock, Request};
-pub use store::{read_registry, InstallManifest, Installed, Plan, Retention, Store, StoreIssue};
+pub use store::{
+    read_registry, CacheEntry, CleanReport, GcReport, InstallManifest, Installed, Plan,
+    RegistryStatus, RemovedEntry, Retention, Store, StoreIssue, StoreStats,
+};
 
 /// Published catalog used by `lqpm --remote`.
 pub const DEFAULT_INDEX: &str =

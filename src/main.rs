@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
+use tempfile::TempDir;
 
 mod protocol;
 
@@ -48,6 +49,9 @@ struct Cli {
     /// Emit machine-readable output.
     #[arg(long, global = true)]
     json: bool,
+    /// Open an existing store without creating or modifying it.
+    #[arg(long, global = true)]
+    read_only: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,6 +65,64 @@ struct Target {
     locked: bool,
     #[arg(long, value_parser=["native","full"])]
     profile: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum StoreCommand {
+    /// Show store location, counts and space usage.
+    Info,
+    /// Show store location, counts and space usage.
+    Stats,
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// List cached packages and their unpacked/archived sizes.
+    List,
+    /// Remove unpacked trees and retained DEBs.
+    Clean {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Alias for `cache clean`.
+    Prune {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Fetch the registry and save a local snapshot.
+    Refresh,
+    /// Show the local registry snapshot status.
+    Status,
+    /// Validate and save a local registry file as the snapshot.
+    Import { file: PathBuf },
+    /// Write the local snapshot to a new file.
+    Export { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum BundleCommand {
+    /// Create a deterministic offline bundle for one profile.
+    Create {
+        version: String,
+        #[arg(long, default_value = "native", value_parser = ["native", "full"])]
+        profile: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify an offline bundle against its own manifest.
+    Verify { file: PathBuf },
+    /// Import an offline bundle after checking it against a trusted build.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        locked: bool,
+        #[arg(long, value_parser = ["full", "archive", "selected"])]
+        retain: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -150,6 +212,31 @@ enum Command {
         #[arg(long, required = true)]
         locked: bool,
     },
+    /// Show store counts and space usage.
+    Store {
+        #[command(subcommand)]
+        command: StoreCommand,
+    },
+    /// Inspect or clean the package cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Remove quarantined data, partial downloads and orphan caches.
+    Gc {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Manage the local registry snapshot.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
+    /// Create, verify or import an offline bundle.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
 }
 
 fn parse_budget(text: &str) -> Result<u64, String> {
@@ -172,6 +259,10 @@ fn parse_budget(text: &str) -> Result<u64, String> {
 fn json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn describe(build: &Build) {
@@ -260,6 +351,9 @@ impl Cli {
                     return read_registry(index, true);
                 }
             }
+            if let Some(snapshot) = store.cached_registry()? {
+                return Ok(snapshot);
+            }
             return store.registry();
         }
         if let Some(index) = &self.registry {
@@ -270,6 +364,13 @@ impl Cli {
 
     fn local_registry(&self, store: &Store) -> Result<Registry> {
         let mut builds = store.registry()?.builds;
+        if let Ok(Some(snapshot)) = store.cached_registry() {
+            for build in snapshot.builds {
+                if !builds.iter().any(|b| b.sha256 == build.sha256) {
+                    builds.push(build);
+                }
+            }
+        }
         for build in store.installed_builds()? {
             if !builds.iter().any(|b| b.sha256 == build.sha256) {
                 builds.push(build);
@@ -322,6 +423,14 @@ impl Cli {
         }
     }
 
+    fn writable(&self, operation: &str) -> Result<()> {
+        ensure!(
+            !self.read_only,
+            "READ_ONLY: cannot {operation} while the store is read-only"
+        );
+        Ok(())
+    }
+
     fn run(&self) -> Result<()> {
         if matches!(
             self.command,
@@ -336,12 +445,21 @@ impl Cli {
             return protocol::register();
         }
         // A rejected desktop request must not even create the package store.
-        let open_store = || {
-            self.home
-                .as_deref()
-                .map_or_else(Store::for_user, Store::open)
+        let open_store = || -> Result<Store> {
+            if self.read_only {
+                let root = match &self.home {
+                    Some(path) => path.clone(),
+                    None => Store::user_root()?,
+                };
+                Store::open_existing(&root)
+            } else {
+                self.home
+                    .as_deref()
+                    .map_or_else(Store::for_user, Store::open)
+            }
         };
         if let Command::Open { uri } = &self.command {
+            self.writable("open a link")?;
             return protocol::open(uri, open_store, self.offline, self.max_download);
         }
         let store = open_store()?;
@@ -355,7 +473,10 @@ impl Cli {
             }
         };
         match &self.command {
-            Command::Import { file } => report(&store.import(file)?)?,
+            Command::Import { file } => {
+                self.writable("import a package")?;
+                report(&store.import(file)?)?;
+            }
             Command::List { local } => {
                 let r = if *local {
                     store.registry()?
@@ -448,7 +569,12 @@ impl Cli {
                     "expected an output file, not a directory"
                 );
                 Store::check_export(&b, paths, &dest)?;
-                if !store.has_export_source(&b, paths)? {
+                if self.read_only {
+                    ensure!(
+                        store.has_export_source_without_restore(&b, paths)?,
+                        "READ_ONLY: selected files are not available in the mounted store"
+                    );
+                } else if !store.has_export_source(&b, paths)? {
                     store.fetch_with_policy(&b, &self.download_policy(), None, None)?;
                 }
                 if batch {
@@ -473,6 +599,7 @@ impl Cli {
                 profile,
                 retain,
             } => {
+                self.writable("install a profile")?;
                 let manager = self.manager(&store)?;
                 let retention = retention_for(profile, retain.as_deref())?;
                 let installed = manager
@@ -487,6 +614,7 @@ impl Cli {
                 }
             }
             Command::Lock => {
+                self.writable("write lqpm.lock")?;
                 let lock = if cwd.join("lqpm.lock").try_exists()? {
                     Lock::load(&cwd)?
                 } else {
@@ -498,6 +626,7 @@ impl Cli {
                 allow_downgrade,
                 dry_run,
             } => {
+                self.writable("update lqpm.lock")?;
                 let registry = self.catalog(&store)?;
                 let lock = if *dry_run {
                     Lock::preview_update(&cwd, &registry, *allow_downgrade)?
@@ -525,6 +654,7 @@ impl Cli {
                 }
             }
             Command::Sync { .. } => {
+                self.writable("sync an installation")?;
                 let lock = Lock::load(&cwd)?;
                 let manager = self.manager(&store)?;
                 let retention = retention_for(&lock.request.profile, None)?;
@@ -548,6 +678,7 @@ impl Cli {
                 }
             }
             Command::Repair { target } => {
+                self.writable("repair an installation")?;
                 let (build, profile) = match self.installed_target(&store, target) {
                     Ok(value) => value,
                     Err(error) => {
@@ -637,6 +768,7 @@ impl Cli {
                 }
             }
             Command::Uninstall { target } => {
+                self.writable("uninstall a profile")?;
                 let (build, profile) = self.installed_target(&store, target)?;
                 store.uninstall(&build, &profile)?;
                 if self.json {
@@ -649,6 +781,285 @@ impl Cli {
                     println!("removed {} ({profile})", build.version);
                 }
             }
+            Command::Store { command } => {
+                let stats = store.stats()?;
+                match command {
+                    StoreCommand::Info | StoreCommand::Stats => {}
+                }
+                if self.json {
+                    json(&stats)?;
+                } else {
+                    println!("Store: {}", stats.root.display());
+                    println!("Packages: {}", stats.packages);
+                    println!(
+                        "Installed: {} builds, {} profiles",
+                        stats.installed_builds, stats.installed_profiles
+                    );
+                    println!("Cache: {}", mib(stats.cache_bytes));
+                    println!("Installations: {}", mib(stats.install_bytes));
+                    println!("Partial: {}", mib(stats.partial_bytes));
+                    println!("Corrupt: {}", mib(stats.corrupt_bytes));
+                    println!("Reclaimable: {}", mib(stats.reclaimable_bytes));
+                }
+            }
+            Command::Cache { command } => match command {
+                CacheCommand::List => {
+                    let entries = store.cache_entries()?;
+                    if self.json {
+                        json(&entries)?;
+                    } else {
+                        for entry in &entries {
+                            println!(
+                                "{}\t{}\ttree={}\tdeb={}\t{}\tinstalled={}",
+                                entry.version.as_deref().unwrap_or("-"),
+                                entry.sha256,
+                                entry.tree,
+                                entry.deb,
+                                mib(entry.total_bytes),
+                                entry.installed_profiles
+                            );
+                        }
+                    }
+                }
+                CacheCommand::Clean { dry_run } | CacheCommand::Prune { dry_run } => {
+                    self.writable("clean the cache")?;
+                    let report = store.clean_cache(*dry_run)?;
+                    if self.json {
+                        json(&report)?;
+                    } else {
+                        for entry in &report.entries {
+                            println!(
+                                "{}\t{}\t{}",
+                                if report.dry_run {
+                                    "would remove"
+                                } else {
+                                    "removed"
+                                },
+                                entry.kind,
+                                entry.path.display()
+                            );
+                        }
+                        println!(
+                            "{} {}",
+                            if report.dry_run {
+                                "Reclaimable:"
+                            } else {
+                                "Freed:"
+                            },
+                            mib(report.freed_bytes)
+                        );
+                    }
+                }
+            },
+            Command::Gc { dry_run } => {
+                self.writable("run garbage collection")?;
+                let report = store.gc(*dry_run)?;
+                if self.json {
+                    json(&report)?;
+                } else {
+                    for entry in &report.entries {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            if report.dry_run {
+                                "would remove"
+                            } else {
+                                "removed"
+                            },
+                            entry.kind,
+                            mib(entry.bytes),
+                            entry.path.display()
+                        );
+                    }
+                    println!(
+                        "{} {}",
+                        if report.dry_run {
+                            "Reclaimable:"
+                        } else {
+                            "Freed:"
+                        },
+                        mib(report.freed_bytes)
+                    );
+                }
+            }
+            Command::Registry { command } => match command {
+                RegistryCommand::Refresh => {
+                    self.writable("refresh the registry snapshot")?;
+                    let location = self.registry.as_deref().unwrap_or(DEFAULT_INDEX);
+                    let registry = store.refresh_registry(location, self.offline)?;
+                    if self.json {
+                        json(&registry)?;
+                    } else {
+                        println!(
+                            "saved {} builds to {}",
+                            registry.builds.len(),
+                            store.root().join("registry/index.json").display()
+                        );
+                    }
+                }
+                RegistryCommand::Status => {
+                    let status = store.registry_status()?;
+                    if self.json {
+                        json(&status)?;
+                    } else {
+                        println!("Path: {}", status.path.display());
+                        println!("Exists: {}", status.exists);
+                        println!("Builds: {}", status.builds);
+                        if let Some(checked) = status.checked_at {
+                            println!(
+                                "Checked: {} ({} seconds ago)",
+                                checked,
+                                status.age_seconds.unwrap_or(0)
+                            );
+                        }
+                        if let Some(source) = &status.source {
+                            println!("Source: {source}");
+                        }
+                    }
+                }
+                RegistryCommand::Import { file } => {
+                    self.writable("import a registry snapshot")?;
+                    let registry = store.import_registry(file)?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "builds": registry.builds.len(),
+                            "path": store.root().join("registry/index.json"),
+                        }))?;
+                    } else {
+                        println!(
+                            "imported {} builds into {}",
+                            registry.builds.len(),
+                            store.root().join("registry/index.json").display()
+                        );
+                    }
+                }
+                RegistryCommand::Export { file } => {
+                    let registry = store.export_registry(file)?;
+                    if self.json {
+                        json(&serde_json::json!({"path": file, "builds": registry.builds.len()}))?;
+                    } else {
+                        self.path(file)?;
+                    }
+                }
+            },
+            Command::Bundle { command } => match command {
+                BundleCommand::Create {
+                    version,
+                    profile,
+                    output,
+                } => {
+                    self.writable("create an offline bundle")?;
+                    let build = self.resolve_build(&store, version)?;
+                    let files = build.select(profile)?;
+                    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+                    if !store.has_export_source(&build, &paths)? {
+                        store.fetch_with_policy(&build, &self.download_policy(), None, None)?;
+                    }
+                    let output = output.clone().unwrap_or_else(|| {
+                        PathBuf::from(format!("linuxqq-{}-{profile}.lqpm", build.version))
+                    });
+                    let manifest = lqpm::create_bundle(
+                        &build,
+                        profile,
+                        |file| store.source_path(&build, &file.path),
+                        &output,
+                    )?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "path": output,
+                            "version": manifest.build.version,
+                            "profile": manifest.profile,
+                            "files": manifest.files.len(),
+                        }))?;
+                    } else {
+                        self.path(&output)?;
+                    }
+                }
+                BundleCommand::Verify { file } => {
+                    let manifest = lqpm::verify_bundle(file)?;
+                    if self.json {
+                        json(&manifest)?;
+                    } else {
+                        println!(
+                            "{} {}: OK ({} files)",
+                            manifest.build.version,
+                            manifest.profile,
+                            manifest.files.len()
+                        );
+                    }
+                }
+                BundleCommand::Import {
+                    file,
+                    locked,
+                    retain,
+                } => {
+                    self.writable("import an offline bundle")?;
+                    let manifest = lqpm::read_bundle_manifest(file)?;
+                    let (build, profile) = if *locked {
+                        let lock = Lock::load(&cwd)?;
+                        ensure!(
+                            lock.build.sha256 == manifest.build.sha256
+                                && lock.build.version == manifest.build.version,
+                            "bundle does not match lqpm.lock"
+                        );
+                        ensure!(
+                            lock.request.profile == manifest.profile,
+                            "bundle profile does not match lqpm.lock"
+                        );
+                        (lock.build, lock.request.profile)
+                    } else {
+                        let selector = format!(
+                            "{}@{}",
+                            manifest.build.version,
+                            &manifest.build.sha256[..12]
+                        );
+                        let build = self.resolve_build(&store, &selector)?;
+                        ensure!(
+                            build.sha256 == manifest.build.sha256
+                                && build.version == manifest.build.version,
+                            "bundle does not match the trusted registry"
+                        );
+                        (build, manifest.profile.clone())
+                    };
+                    ensure!(
+                        build.arch == manifest.build.arch,
+                        "bundle architecture does not match"
+                    );
+                    let expected: Vec<lqpm::FileRecord> =
+                        build.select(&profile)?.into_iter().cloned().collect();
+                    ensure!(
+                        expected.len() == manifest.files.len()
+                            && expected
+                                .iter()
+                                .all(|file| manifest.files.iter().any(|entry| {
+                                    entry.path == file.path
+                                        && entry.sha256 == file.sha256
+                                        && entry.size == file.size
+                                        && entry.executable == file.executable
+                                })),
+                        "bundle files do not match the trusted build"
+                    );
+                    let temp = TempDir::new_in(store.root())?;
+                    let tree = temp.path().join("tree");
+                    let extracted = lqpm::extract_bundle(file, &tree)?;
+                    ensure!(
+                        extracted.build.sha256 == build.sha256 && extracted.profile == profile,
+                        "bundle changed during import"
+                    );
+                    let retention = retention_for(&profile, retain.as_deref())?;
+                    let root = store.install_from_tree(&build, &profile, &tree, retention)?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "version": build.version,
+                            "sha256": build.sha256,
+                            "profile": profile,
+                            "root": root,
+                            "source": "bundle",
+                        }))?;
+                    } else {
+                        self.path(&root)?;
+                    }
+                }
+            },
         }
         Ok(())
     }

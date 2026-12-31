@@ -160,6 +160,13 @@ impl Manager {
 
     fn local_registry(&self) -> Result<Registry> {
         let mut builds = self.store.registry()?.builds;
+        if let Ok(Some(snapshot)) = self.store.cached_registry() {
+            for build in snapshot.builds {
+                if !builds.iter().any(|b| b.sha256 == build.sha256) {
+                    builds.push(build);
+                }
+            }
+        }
         for build in self.store.installed_builds()? {
             if !builds.iter().any(|b| b.sha256 == build.sha256) {
                 builds.push(build);
@@ -175,7 +182,20 @@ impl Manager {
     }
 
     fn remote_registry(&self) -> Result<Registry> {
-        crate::read_registry(&self.registry_url, false)
+        match crate::read_registry(&self.registry_url, false) {
+            Ok(registry) => {
+                let _ = self.store.save_registry(&registry, &self.registry_url);
+                Ok(registry)
+            }
+            Err(error) => {
+                if self.source == SourcePolicy::Auto {
+                    if let Ok(Some(snapshot)) = self.store.cached_registry() {
+                        return Ok(snapshot);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Resolve a selector according to the configured source policy.

@@ -66,6 +66,48 @@ lqpm install 3.2.35 --profile full                       # 默认保留完整缓
 
 `native` 默认使用 `selected`，常驻文件从约 783 MiB 降到约 166 MiB；`full` 默认保留完整解包目录。原始 DEB 和完整目录仍然只在需要时下载。
 
+```sh
+lqpm store stats
+lqpm cache list
+lqpm cache clean --dry-run
+lqpm cache clean
+lqpm gc --dry-run
+lqpm gc
+```
+
+`store stats` 统计缓存、安装、临时文件、损坏隔离区及可回收空间。`cache clean` 删除解包目录和保留的 DEB；没有安装 profile 的缓存包会整体移除，已安装的 profile 只保留元数据并继续可用。`gc` 清理 `corrupt/`、`partial/` 和没有有效清单的孤立缓存；正在被下载锁占用的 partial 文件不会被删除。
+
+### 离线 Bundle
+
+```sh
+lqpm bundle create 3.2.35 --profile native -o linuxqq-native.lqpm
+lqpm bundle verify linuxqq-native.lqpm
+lqpm bundle import linuxqq-native.lqpm --locked
+```
+
+Bundle 是确定性 tar.xz，包含清单和所选 profile 的每个文件。`create` 从已安装目录或缓存读取并再次校验摘要；`verify` 核对包内清单与全部文件；`import` 必须把清单与 `lqpm.lock`（`--locked`）或受信任的索引构建比对，然后重新校验并安装，不能仅凭 Bundle 自带的摘要信任来源。`import` 不需要网络。
+
+### 只读挂载
+
+```sh
+lqpm --read-only path 3.2.35 --profile native --app-dir
+lqpm --read-only verify 3.2.35 --profile native
+lqpm --read-only get 3.2.35 resources/app/libbugly.so -o ./libbugly.so
+```
+
+`--read-only` 打开已有存储目录而不创建或修改它；`path`、`verify`、`get`、`list`、`plan`、`doctor`、`store stats` 等读取命令可用，安装、修复、卸载、清理、Bundle 创建和索引刷新会返回 `READ_ONLY` 错误。适合把准备好的存储目录只读挂载进容器。
+
+### 索引本地快照
+
+```sh
+lqpm registry refresh
+lqpm registry status
+lqpm registry export catalog.json
+lqpm registry import catalog.json
+```
+
+成功查询远端索引后会保存本地快照；`--offline` 或网络不可用时，`auto` 策略会使用快照解析版本。`registry refresh` 需要联网，`status` 显示来源和快照年龄，`import`/`export` 用于在机器之间迁移已校验的索引。
+
 ### 修复与诊断
 
 ```sh
@@ -102,7 +144,7 @@ lqpm install 3.2.35 --profile native --retry 3 --timeout 300 --max-download 256M
 
 ```toml
 [dependencies]
-lqpm = { version = "0.2", default-features = false }
+lqpm = { version = "0.3", default-features = false }
 ```
 
 推荐使用高层 `Manager`：
@@ -137,6 +179,8 @@ fn native_dir() -> lqpm::Result<std::path::PathBuf> {
 ```
 
 所有操作均为同步调用，异步程序应在阻塞线程中执行。`lqpm::error_json(&error)` 可把任意错误转换成带 `code` 和 `retryable` 的 JSON。
+
+`Store` 还提供 `stats`、`cache_entries`、`clean_cache`、`gc`、`save_registry`、`cached_registry`、`registry_status` 和 `install_from_tree`；`lqpm::create_bundle`、`verify_bundle`、`read_bundle_manifest`、`extract_bundle` 与 `PortableManifest` 暴露离线 Bundle 能力。
 
 ## 从网页打开本机 CLI
 
