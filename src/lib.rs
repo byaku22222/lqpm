@@ -47,6 +47,12 @@
 //! [`Manager::open_existing`] support read-only mounts, while [`Store::stats`],
 //! [`Store::clean_cache`] and [`Store::gc`] report and reclaim space.
 //!
+//! Arbitrary file subsets can be installed with [`Store::install_selection`]
+//! and managed with [`Store::verify_selection`], [`Store::repair_selection`]
+//! and [`Store::uninstall_selection`]. [`DownloadPolicy::mirror`] adds an HTTPS
+//! mirror between the upstream source and the GitHub backup; every candidate
+//! is still checked against the catalog's size and SHA-256.
+//!
 //! Only use trusted registries and local packages. A SHA-256 digest identifies
 //! content; it does not authenticate its publisher.
 

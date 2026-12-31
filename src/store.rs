@@ -978,25 +978,49 @@ impl Store {
             return Ok(0);
         }
         download::emit(progress, Progress::Resolving);
-        let source = allowed_package_source(build)?;
-        let mut candidates = vec![source.clone()];
-        if source.path().starts_with("/qqfile/") {
-            candidates.push(release_asset_url(
-                build,
-                &format!(
-                    "linuxqq_{version}_{arch}.deb",
-                    version = build.version,
-                    arch = build.arch
-                ),
-            )?);
+        let source = allowed_package_source(build).ok();
+        let mut candidates: Vec<(&'static str, Url)> = Vec::new();
+        if let Some(source) = &source {
+            candidates.push(("Tencent", source.clone()));
         }
+        if let Some(mirror) = &policy.mirror {
+            candidates.push((
+                "mirror",
+                mirror_url(
+                    mirror,
+                    &format!(
+                        "linuxqq_{version}_{arch}.deb",
+                        version = build.version,
+                        arch = build.arch
+                    ),
+                )?,
+            ));
+        }
+        if let Some(source) = &source {
+            if source.path().starts_with("/qqfile/") {
+                candidates.push((
+                    "GitHub backup",
+                    release_asset_url(
+                        build,
+                        &format!(
+                            "linuxqq_{version}_{arch}.deb",
+                            version = build.version,
+                            arch = build.arch
+                        ),
+                    )?,
+                ));
+            }
+        }
+        ensure!(
+            !candidates.is_empty(),
+            "no package URL; import the DEB first or configure a mirror"
+        );
         let partial = self
             .root
             .join("partial")
             .join(format!("{}.part", build.sha256));
         let mut last_error = None;
-        for (index, url) in candidates.iter().enumerate() {
-            let official = index == 0 && url == &source;
+        for (index, (label, url)) in candidates.iter().enumerate() {
             let mut get = |target: &Url, range: Option<u64>| -> Result<ureq::Response> {
                 let response = download::http_get(target, range, policy)?;
                 if target.host_str() == Some("github.com")
@@ -1044,15 +1068,14 @@ impl Store {
                     if text.contains("INTEGRITY_MISMATCH") || text.contains("CANCELLED") {
                         return Err(error);
                     }
-                    if official {
-                        last_error = Some(error);
+                    last_error = Some(error);
+                    if index + 1 < candidates.len() {
                         continue;
                     }
-                    return Err(error.context(if official {
-                        "Tencent download failed"
-                    } else {
-                        "GitHub backup failed"
-                    }));
+                    return Err(last_error
+                        .take()
+                        .unwrap()
+                        .context(format!("{label} download failed")));
                 }
             }
         }
@@ -1119,69 +1142,151 @@ impl Store {
         if self.verify(build, "native").is_ok() {
             return Ok(0);
         }
-        let manifest_url = release_asset_url(build, &native_manifest_name(build))?;
-        let response = self.github_get(&manifest_url, policy, cancel)?;
-        let status = response.status();
-        ensure!(
-            status == 200,
-            "unexpected HTTP status {status} for native bundle manifest"
-        );
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take((1 << 20) + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 1 << 20,
-            "native bundle manifest is too large"
-        );
-        let manifest: NativeBundle =
-            serde_json::from_slice(&bytes).context("parse native bundle manifest")?;
-        manifest.validate(build)?;
-        ensure!(
-            policy.max_bytes.is_none_or(|n| n >= manifest.bundle.size),
-            "DOWNLOAD_LIMIT: native bundle requires {} bytes",
-            manifest.bundle.size
-        );
+        let mut pairs: Vec<(&'static str, Url, Url)> = Vec::new();
+        if let Some(mirror) = &policy.mirror {
+            pairs.push((
+                "mirror",
+                mirror_url(mirror, &native_manifest_name(build))?,
+                mirror_url(mirror, &native_bundle_name(build))?,
+            ));
+        }
+        pairs.push((
+            "GitHub backup",
+            release_asset_url(build, &native_manifest_name(build))?,
+            release_asset_url(build, &native_bundle_name(build))?,
+        ));
         let partial = self
             .root
             .join("partial")
             .join(format!("{}.native.part", build.sha256));
-        let bundle_url = release_asset_url(build, &native_bundle_name(build))?;
-        let mut get = |target: &Url, range: Option<u64>| -> Result<ureq::Response> {
-            let response = download::http_get(target, range, policy)?;
-            if target.host_str() == Some("github.com")
-                && matches!(response.status(), 301 | 302 | 303 | 307 | 308)
-            {
-                let locations = response.all("Location");
-                let [location] = locations.as_slice() else {
-                    bail!("expected one GitHub release Location");
-                };
-                let redirect = https_url(location)?;
-                ensure!(
-                    redirect.host_str() == Some("release-assets.githubusercontent.com")
-                        && redirect.port().is_none()
-                        && redirect
-                            .path()
-                            .starts_with("/github-production-release-asset/")
-                        && redirect.fragment().is_none(),
-                    "unsupported GitHub release redirect"
-                );
-                download::http_get(&redirect, range, policy)
-            } else {
-                Ok(response)
+        let mut chosen: Option<NativeBundle> = None;
+        let mut last_error: Option<anyhow::Error> = None;
+        for (index, (label, manifest_url, bundle_url)) in pairs.iter().enumerate() {
+            if let Some(token) = cancel {
+                token.check()?;
             }
-        };
-        download::download_to_file(
-            &bundle_url,
-            &partial,
-            manifest.bundle.size,
-            &manifest.bundle.sha256,
-            policy,
-            cancel,
-            progress,
-            &mut get,
-        )?;
+            let response = match self.github_get(manifest_url, policy, cancel) {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(error);
+                    if index + 1 < pairs.len() {
+                        continue;
+                    }
+                    return Err(last_error
+                        .take()
+                        .unwrap()
+                        .context(format!("{label} native manifest failed")));
+                }
+            };
+            if response.status() != 200 {
+                last_error = Some(anyhow!(
+                    "unexpected HTTP status {} for native bundle manifest",
+                    response.status()
+                ));
+                if index + 1 < pairs.len() {
+                    continue;
+                }
+                return Err(last_error
+                    .take()
+                    .unwrap()
+                    .context(format!("{label} native manifest failed")));
+            }
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .take((1 << 20) + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() <= 1 << 20,
+                "native bundle manifest is too large"
+            );
+            let manifest: NativeBundle = match serde_json::from_slice(&bytes) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    last_error = Some(error.into());
+                    if index + 1 < pairs.len() {
+                        continue;
+                    }
+                    return Err(last_error
+                        .take()
+                        .unwrap()
+                        .context(format!("{label} native manifest failed")));
+                }
+            };
+            if let Err(error) = manifest.validate(build) {
+                last_error = Some(error);
+                if index + 1 < pairs.len() {
+                    continue;
+                }
+                return Err(last_error
+                    .take()
+                    .unwrap()
+                    .context(format!("{label} native manifest failed")));
+            }
+            ensure!(
+                policy.max_bytes.is_none_or(|n| n >= manifest.bundle.size),
+                "DOWNLOAD_LIMIT: native bundle requires {} bytes",
+                manifest.bundle.size
+            );
+            let mut get = |target: &Url, range: Option<u64>| -> Result<ureq::Response> {
+                let response = download::http_get(target, range, policy)?;
+                if target.host_str() == Some("github.com")
+                    && matches!(response.status(), 301 | 302 | 303 | 307 | 308)
+                {
+                    let locations = response.all("Location");
+                    let [location] = locations.as_slice() else {
+                        bail!("expected one GitHub release Location");
+                    };
+                    let redirect = https_url(location)?;
+                    ensure!(
+                        redirect.host_str() == Some("release-assets.githubusercontent.com")
+                            && redirect.port().is_none()
+                            && redirect
+                                .path()
+                                .starts_with("/github-production-release-asset/")
+                            && redirect.fragment().is_none(),
+                        "unsupported GitHub release redirect"
+                    );
+                    download::http_get(&redirect, range, policy)
+                } else {
+                    Ok(response)
+                }
+            };
+            match download::download_to_file(
+                bundle_url,
+                &partial,
+                manifest.bundle.size,
+                &manifest.bundle.sha256,
+                policy,
+                cancel,
+                progress,
+                &mut get,
+            ) {
+                Ok(()) => {
+                    chosen = Some(manifest);
+                    break;
+                }
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    if text.contains("INTEGRITY_MISMATCH") || text.contains("CANCELLED") {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                    if index + 1 < pairs.len() {
+                        continue;
+                    }
+                    return Err(last_error
+                        .take()
+                        .unwrap()
+                        .context(format!("{label} native bundle failed")));
+                }
+            }
+        }
+        let manifest = chosen.ok_or_else(|| {
+            last_error
+                .take()
+                .unwrap_or_else(|| anyhow!("no native bundle source available"))
+        })?;
         download::emit(progress, Progress::Extracting);
         let stage = TempDir::new_in(&self.root)?;
         let app = stage.path().join("app");
@@ -1403,12 +1508,14 @@ impl Store {
 
     fn manifest_path(&self, build: &Build, profile: &str) -> Result<PathBuf> {
         let files: Vec<FileRecord> = build.select(profile)?.into_iter().cloned().collect();
-        let id = Self::profile_id(&files)?;
-        Ok(self
-            .root
-            .join("installs")
-            .join(&build.sha256)
-            .join(format!("{id}.json")))
+        Ok(self.manifest_path_for_files(build, &files))
+    }
+
+    fn manifest_path_for_files(&self, build: &Build, files: &[FileRecord]) -> PathBuf {
+        self.root.join("installs").join(&build.sha256).join(format!(
+            "{}.json",
+            Self::profile_id(files).unwrap_or_default()
+        ))
     }
 
     fn target(&self, build: &Build, profile: &str) -> Result<PathBuf> {
@@ -1418,13 +1525,7 @@ impl Store {
     }
 
     fn write_manifest(&self, manifest: &InstallManifest) -> Result<()> {
-        let files: Vec<FileRecord> = manifest
-            .build
-            .select(&manifest.profile)?
-            .into_iter()
-            .cloned()
-            .collect();
-        let id = Self::profile_id(&files)?;
+        let id = Self::profile_id(&manifest.files)?;
         let path = self
             .root
             .join("installs")
@@ -1597,8 +1698,8 @@ impl Store {
     where
         F: Fn(&FileRecord) -> Result<PathBuf>,
     {
-        let _lock = self.lock_build(&build.sha256)?;
-        self.install_from_locked(build, profile, source, retention)
+        let files: Vec<FileRecord> = build.select(profile)?.into_iter().cloned().collect();
+        self.install_files(build, profile, files, source, retention)
     }
 
     fn install_from_locked<F>(
@@ -1611,11 +1712,49 @@ impl Store {
     where
         F: Fn(&FileRecord) -> Result<PathBuf>,
     {
-        build.validate()?;
         let files: Vec<FileRecord> = build.select(profile)?.into_iter().cloned().collect();
+        self.install_files_locked(build, profile, files, source, retention)
+    }
+
+    fn install_files<F>(
+        &self,
+        build: &Build,
+        profile: &str,
+        files: Vec<FileRecord>,
+        source: F,
+        retention: Retention,
+    ) -> Result<PathBuf>
+    where
+        F: Fn(&FileRecord) -> Result<PathBuf>,
+    {
+        let _lock = self.lock_build(&build.sha256)?;
+        self.install_files_locked(build, profile, files, source, retention)
+    }
+
+    fn install_files_locked<F>(
+        &self,
+        build: &Build,
+        profile: &str,
+        files: Vec<FileRecord>,
+        source: F,
+        retention: Retention,
+    ) -> Result<PathBuf>
+    where
+        F: Fn(&FileRecord) -> Result<PathBuf>,
+    {
+        build.validate()?;
+        ensure!(!files.is_empty(), "no files selected");
+        let mut selected = HashSet::new();
+        for file in &files {
+            ensure!(
+                build.files.contains(file) && selected.insert(file.path.as_str()),
+                "invalid or duplicate file: {}",
+                file.path
+            );
+        }
         let dir = self.install_root(build, &files);
         if dir.try_exists()? {
-            return self.verify(build, profile);
+            return self.verify_files(&files, &dir).map(|()| dir);
         }
         let stage = TempDir::new_in(&self.root)?;
         for file in &files {
@@ -1630,14 +1769,14 @@ impl Store {
             schema: crate::SCHEMA,
             build: build.clone(),
             profile: profile.to_owned(),
-            files,
+            files: files.clone(),
         };
         self.write_manifest(&manifest)?;
         let staged = stage.keep();
         if let Err(error) = fs::rename(&staged, &dir) {
             if dir.try_exists()? {
                 let _ = fs::remove_dir_all(&staged);
-                return self.verify(build, profile);
+                return self.verify_files(&files, &dir).map(|()| dir);
             }
             return Err(error.into());
         }
@@ -1733,6 +1872,89 @@ impl Store {
         self.install_from(build, profile, |file| Ok(tree.join(&file.path)), retention)
     }
 
+    /// Install an arbitrary subset of a build's files as a `custom` profile.
+    /// The selection is content-addressed, so equal selections share a directory.
+    pub fn install_selection(
+        &self,
+        build: &Build,
+        files: Vec<FileRecord>,
+        retention: Retention,
+    ) -> Result<PathBuf> {
+        let dir = self.install_root(build, &files);
+        if !dir.try_exists()? {
+            if let Err(error) = self.ensure_tree(build) {
+                if dir.try_exists()? {
+                    return self.verify_files(&files, &dir).map(|()| dir);
+                }
+                return Err(error);
+            }
+        }
+        let tree = self.cache(build).join("tree");
+        self.install_files(
+            build,
+            "custom",
+            files,
+            |file| {
+                let path = tree.join(&file.path);
+                ensure!(
+                    path.is_file(),
+                    "CACHE_MISS: {} is not unpacked; restore or fetch the package first",
+                    file.path
+                );
+                Ok(path)
+            },
+            retention,
+        )
+    }
+
+    /// Verify an arbitrary selection previously installed as a `custom` profile.
+    pub fn verify_selection(&self, build: &Build, files: &[FileRecord]) -> Result<PathBuf> {
+        build.validate()?;
+        let root = self.install_root(build, files);
+        ensure!(root.is_dir(), "{} (custom) is not installed", build.version);
+        self.verify_files(files, &root)?;
+        Ok(root)
+    }
+
+    /// Rebuild an arbitrary selection from local cache or a retained DEB.
+    pub fn repair_selection(
+        &self,
+        build: &Build,
+        files: Vec<FileRecord>,
+        retention: Retention,
+    ) -> Result<PathBuf> {
+        let dir = self.install_root(build, &files);
+        if dir.try_exists()? && self.verify_files(&files, &dir).is_ok() {
+            return Ok(dir);
+        }
+        {
+            let _lock = self.lock_build(&build.sha256)?;
+            if dir.try_exists()? && self.verify_files(&files, &dir).is_err() {
+                self.quarantine(&dir)?;
+            }
+            let tree = self.cache(build).join("tree");
+            if tree.try_exists()? && !self.tree_valid(build)? {
+                self.quarantine(&tree)?;
+            }
+        }
+        self.ensure_tree(build)?;
+        self.install_selection(build, files, retention)
+    }
+
+    /// Remove one content-addressed custom selection.
+    pub fn uninstall_selection(&self, build: &Build, files: &[FileRecord]) -> Result<()> {
+        let dir = self.install_root(build, files);
+        let manifest = self.manifest_path_for_files(build, files);
+        let _lock = self.lock_build(&build.sha256)?;
+        if dir.try_exists()? {
+            fs::remove_dir_all(&dir)?;
+        }
+        if manifest.try_exists()? {
+            fs::remove_file(&manifest)?;
+        }
+        Ok(())
+    }
+
     /// Rebuild an installed profile from local cache or retained DEB.
     pub fn repair(&self, build: &Build, profile: &str) -> Result<PathBuf> {
         self.repair_with_retention(build, profile, Retention::FullTree)
@@ -1795,21 +2017,13 @@ impl Store {
         Ok(())
     }
 
-    /// Check installed paths, modes, sizes and digests and return the profile root.
-    pub fn verify(&self, build: &Build, profile: &str) -> Result<PathBuf> {
-        let root = self.target(build, profile)?;
-        ensure!(
-            root.is_dir(),
-            "{} ({profile}) is not installed",
-            build.version
-        );
-        let files = build.select(profile)?;
+    fn verify_files(&self, files: &[FileRecord], root: &Path) -> Result<()> {
         let mut expected = HashSet::new();
         for file in files {
-            verified(&root, file, true)?;
+            verified(root, file, true)?;
             expected.insert(root.join(&file.path));
         }
-        let mut pending = vec![root.clone()];
+        let mut pending = vec![root.to_path_buf()];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
@@ -1826,7 +2040,56 @@ impl Store {
             }
         }
         ensure!(expected.is_empty(), "INTEGRITY_MISMATCH: missing entries");
+        Ok(())
+    }
+
+    /// Check installed paths, modes, sizes and digests and return the profile root.
+    pub fn verify(&self, build: &Build, profile: &str) -> Result<PathBuf> {
+        let files: Vec<FileRecord> = build.select(profile)?.into_iter().cloned().collect();
+        let root = self.install_root(build, &files);
+        ensure!(
+            root.is_dir(),
+            "{} ({profile}) is not installed",
+            build.version
+        );
+        self.verify_files(&files, &root)?;
         Ok(root)
+    }
+
+    /// Verify one installed profile or custom selection using its manifest.
+    pub fn verify_installed(&self, installed: &Installed) -> Result<()> {
+        let dir = self.root.join("installs").join(&installed.sha256);
+        if dir.is_dir() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(manifest) = self.read_manifest(&entry.path()) {
+                    let root = self.install_root(&manifest.build, &manifest.files);
+                    if root == installed.path {
+                        ensure!(
+                            root.is_dir(),
+                            "{} ({}) is not installed",
+                            installed.version,
+                            installed.profile
+                        );
+                        return self.verify_files(&manifest.files, &root);
+                    }
+                }
+            }
+        }
+        if let Some(build) = self
+            .installed_builds()?
+            .into_iter()
+            .find(|build| build.sha256 == installed.sha256)
+        {
+            if build.profiles.contains_key(&installed.profile) {
+                self.verify(&build, &installed.profile)?;
+                return Ok(());
+            }
+        }
+        bail!("missing install manifest for {}", installed.path.display())
     }
 }
 
@@ -1932,6 +2195,21 @@ fn release_asset_url(build: &Build, filename: &str) -> Result<Url> {
         arch = build.arch,
         digest = &build.sha256[..12],
     ))
+}
+
+fn mirror_url(base: &str, filename: &str) -> Result<Url> {
+    ensure!(
+        !filename.is_empty() && !filename.contains('/'),
+        "invalid mirror file name"
+    );
+    let mut url = https_url(base)?;
+    ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "mirror URL cannot have a query or fragment"
+    );
+    let prefix = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{prefix}/{filename}"));
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -2598,5 +2876,20 @@ mod tests {
         assert!(!orphan.exists());
         assert!(root.path().join("corrupt").is_dir());
         Ok(())
+    }
+
+    #[test]
+    fn mirror_urls_require_https_and_join_names() {
+        let url = mirror_url("https://mirror.example/lqpm/", "linuxqq_1.2.3-4_amd64.deb").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://mirror.example/lqpm/linuxqq_1.2.3-4_amd64.deb"
+        );
+        assert!(mirror_url("http://mirror.example", "a.deb").is_err());
+        assert!(mirror_url("https://mirror.example/?x=1", "a.deb").is_err());
+        assert!(mirror_url("https://mirror.example#frag", "a.deb").is_err());
+        assert!(mirror_url("https://mirror.example", "sub/a.deb").is_err());
+        assert!(mirror_url("https://mirror.example", "").is_err());
+        assert!(mirror_url("https://user:pass@mirror.example", "a.deb").is_err());
     }
 }

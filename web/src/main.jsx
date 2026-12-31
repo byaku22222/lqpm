@@ -2,6 +2,24 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Masthead, useTerminal } from './terminal'
 import { bytes, count, ExportFiles } from './selection'
+import {
+  MAX_SHARE_FILES,
+  MAX_SHARE_QUERY,
+  exportManifest,
+  manifestName,
+  nativeLinks,
+  parseShare,
+  shareLink,
+} from './share'
+import { defaultComparison, diffBuilds } from './diff'
+import {
+  MAX_GROUP_NAME,
+  getStorage,
+  readGroups,
+  removeGroup,
+  upsertGroup,
+  writeGroups,
+} from './groups'
 import './style.css'
 
 const indexUrl = './api/v1/index.json'
@@ -257,6 +275,41 @@ function Digest({ value, label }) {
   )
 }
 
+function NativeLinks({ build }) {
+  const native = nativeLinks(build)
+  if (!native) return null
+  return (
+    <div className="native">
+      <div className="native-links">
+        <span>native 运行集</span>
+        <a
+          className="backup"
+          href={native.bundle.url}
+          target="_blank"
+          rel="noreferrer"
+          title={native.bundle.url}
+        >
+          <span aria-hidden="true">↓</span> 下载 tar.xz
+        </a>
+        <a
+          className="backup"
+          href={native.manifest.url}
+          target="_blank"
+          rel="noreferrer"
+          title={native.manifest.url}
+        >
+          清单 JSON
+        </a>
+      </div>
+      <p className="dim">
+        <code>{native.bundle.name}</code> 是已安装 native 文件集合的确定性
+        tar.xz（不是完整 DEB），用于离线或直接下载 native 组件；压缩包根目录对应{' '}
+        <code>resources/app/</code>。大小不在索引中，此处不显示。
+      </p>
+    </div>
+  )
+}
+
 function Package({ build, probe }) {
   const source = safeSource(build.source_url)
   return (
@@ -308,7 +361,347 @@ function Package({ build, probe }) {
         <SourceStatus build={build} probe={probe} detail />
       </div>
       <Digest value={build.sha256} label="安装包" />
+      <NativeLinks build={build} />
     </section>
+  )
+}
+
+function DiffGroup({ tone, label, items }) {
+  const shown = items.slice(0, 200)
+  return (
+    <details
+      className={`diff-group diff-${tone}`}
+      open={tone !== 'unchanged' && items.length > 0 && items.length <= 50}
+    >
+      <summary>
+        {label} <b>{count(items.length)}</b>
+      </summary>
+      {items.length ? (
+        <>
+          <ul className="diff-list">
+            {shown.map((item) => {
+              const file = item.after || item
+              let size = bytes(file.size)
+              if (tone === 'modified') {
+                const before = bytes(item.before.size)
+                const after = bytes(item.after.size)
+                if (item.before.size === item.after.size)
+                  size = `${after} · 内容变化`
+                else if (before === after)
+                  size = `${count(item.before.size)} B → ${count(item.after.size)} B`
+                else size = `${before} → ${after}`
+              }
+              return (
+                <li key={file.path}>
+                  <code>{file.path}</code>
+                  <span>{size}</span>
+                </li>
+              )
+            })}
+          </ul>
+          {items.length > shown.length && (
+            <p className="dim">
+              仅显示前 {count(shown.length)} 项，共 {count(items.length)} 项。
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="dim">无</p>
+      )}
+    </details>
+  )
+}
+
+function VersionDiff({ builds, build }) {
+  const candidates = useMemo(
+    () => builds.filter((b) => b.demo === build.demo),
+    [builds, build.demo],
+  )
+  const other = useMemo(
+    () => defaultComparison(candidates, build),
+    [candidates, build],
+  )
+  const [baseSha, setBaseSha] = useState(() => other?.sha256 ?? build.sha256)
+  const [compareSha, setCompareSha] = useState(build.sha256)
+  const base = candidates.find((b) => b.sha256 === baseSha) || build
+  const compare = candidates.find((b) => b.sha256 === compareSha) || build
+  const diff = useMemo(() => diffBuilds(base, compare), [base, compare])
+  const option = (b) => (
+    <option key={b.sha256} value={b.sha256}>
+      {b.version} · {b.sha256.slice(0, 10)}
+      {b.sha256 === build.sha256 ? ' · 当前' : ''}
+      {b.demo ? ' · 示例' : ''}
+    </option>
+  )
+  return (
+    <Panel
+      title="版本差异"
+      id="diff"
+      className="diff"
+      extra={
+        <span>
+          {base.version} → {compare.version}
+        </span>
+      }
+    >
+      {candidates.length < 2 ? (
+        <p className="dim">索引中只有一个同类构建，暂无可比较的另一个版本。</p>
+      ) : (
+        <>
+          <div className="diff-controls">
+            <label>
+              基准
+              <select
+                value={base.sha256}
+                onChange={(e) => setBaseSha(e.target.value)}
+                aria-label="基准版本"
+              >
+                {candidates.map(option)}
+              </select>
+            </label>
+            <label>
+              对比
+              <select
+                value={compare.sha256}
+                onChange={(e) => setCompareSha(e.target.value)}
+                aria-label="对比版本"
+              >
+                {candidates.map(option)}
+              </select>
+            </label>
+          </div>
+          <div className="diff-counts" aria-live="polite">
+            <span className="diff-added">
+              新增 <b>{count(diff.counts.added)}</b>
+            </span>
+            <span className="diff-removed">
+              删除 <b>{count(diff.counts.removed)}</b>
+            </span>
+            <span className="diff-modified">
+              修改 <b>{count(diff.counts.modified)}</b>
+            </span>
+            <span className="diff-unchanged">
+              未变 <b>{count(diff.counts.unchanged)}</b>
+            </span>
+          </div>
+          <DiffGroup tone="added" label="新增文件" items={diff.added} />
+          <DiffGroup tone="removed" label="删除文件" items={diff.removed} />
+          <DiffGroup tone="modified" label="修改文件" items={diff.modified} />
+          <DiffGroup tone="unchanged" label="未变文件" items={diff.unchanged} />
+        </>
+      )}
+    </Panel>
+  )
+}
+
+function Groups({ build, selected, groups, storage, onGroups, onApply }) {
+  const [name, setName] = useState('')
+  const [note, setNote] = useState('')
+  const known = useMemo(
+    () => new Set(build.files.map((file) => file.path)),
+    [build],
+  )
+  function save(event) {
+    event.preventDefault()
+    const trimmed = name.trim()
+    if (!storage) {
+      setNote('浏览器本地存储不可用，分组无法保存。')
+      return
+    }
+    if (!trimmed) {
+      setNote('请输入分组名称。')
+      return
+    }
+    if (!selected.length) {
+      setNote('请先勾选要保存的文件。')
+      return
+    }
+    const next = upsertGroup(groups, {
+      name: trimmed,
+      files: selected.map((file) => file.path),
+      version: build.version,
+      sha256: build.sha256,
+    })
+    if (!writeGroups(storage, next)) {
+      setNote('无法写入本地存储（可能被禁用或空间不足），分组未保存。')
+      return
+    }
+    onGroups(next)
+    setName('')
+    setNote(`已保存分组「${trimmed}」：${count(selected.length)} 项。`)
+  }
+  function apply(group) {
+    const available = group.files.filter((path) => known.has(path))
+    const missing = group.files.length - available.length
+    onApply(available)
+    setNote(
+      available.length
+        ? `已应用分组「${group.name}」：${count(available.length)} 项${missing ? `，忽略 ${count(missing)} 项（当前版本不存在）` : ''}。`
+        : `分组「${group.name}」的 ${count(group.files.length)} 项在当前版本中都不存在。`,
+    )
+  }
+  function remove(group) {
+    const next = removeGroup(groups, group.name)
+    if (!writeGroups(storage, next)) {
+      setNote('无法写入本地存储，分组未删除。')
+      return
+    }
+    onGroups(next)
+    setNote(`已删除分组「${group.name}」。`)
+  }
+  return (
+    <div className="groups" aria-label="自定义分组">
+      <div className="group-chips">
+        <span className="dim">分组</span>
+        {groups.length ? (
+          groups.map((group) => (
+            <span className="group-chip" key={group.name}>
+              <button
+                type="button"
+                onClick={() => apply(group)}
+                title={`保存于 ${group.version ?? '未知版本'}${group.sha256 ? ` · ${group.sha256.slice(0, 12)}` : ''} · ${group.files.length} 项`}
+              >
+                {group.name} <b>{count(group.files.length)}</b>
+              </button>
+              <button
+                type="button"
+                aria-label={`删除分组 ${group.name}`}
+                title="删除分组"
+                onClick={() => remove(group)}
+              >
+                [x]
+              </button>
+            </span>
+          ))
+        ) : (
+          <span className="dim">暂无分组</span>
+        )}
+      </div>
+      <form className="group-save" onSubmit={save}>
+        <input
+          type="text"
+          value={name}
+          maxLength={MAX_GROUP_NAME}
+          placeholder="分组名称"
+          aria-label="分组名称"
+          spellCheck="false"
+          autoComplete="off"
+          onChange={(e) => setName(e.target.value)}
+        />
+        <button
+          type="submit"
+          disabled={!storage || !selected.length || !name.trim()}
+        >
+          保存当前选择
+        </button>
+      </form>
+      <p className="dim">
+        {storage
+          ? '分组保存在此浏览器，按文件路径记录；应用时只选择当前版本中存在的文件。'
+          : '浏览器本地存储不可用，分组无法保存。'}
+      </p>
+      {note && (
+        <p className="group-note" role="status" aria-live="polite">
+          {note}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function downloadJson(name, text) {
+  const url = URL.createObjectURL(
+    new Blob([text], { type: 'application/json' }),
+  )
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function SharePanel({ build, paths, selected, share }) {
+  const [copy, setCopy] = useState('')
+  const [exported, setExported] = useState('')
+  const copyTimer = useRef()
+  const exportTimer = useRef()
+  useEffect(() => {
+    setCopy('')
+  }, [share.href])
+  useEffect(
+    () => () => {
+      clearTimeout(copyTimer.current)
+      clearTimeout(exportTimer.current)
+    },
+    [],
+  )
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(share.href)
+      setCopy('已复制分享链接')
+    } catch {
+      setCopy('复制失败，请手动复制下方链接')
+    }
+    clearTimeout(copyTimer.current)
+    copyTimer.current = setTimeout(() => setCopy(''), 2400)
+  }
+  function exportJson() {
+    const manifest = exportManifest(build, paths)
+    if (!manifest.files.length) {
+      setExported('没有可导出的文件')
+      return
+    }
+    const name = manifestName(build)
+    downloadJson(name, `${JSON.stringify(manifest, null, 2)}\n`)
+    setExported(`已导出 ${name}（${count(manifest.files.length)} 项）`)
+    clearTimeout(exportTimer.current)
+    exportTimer.current = setTimeout(() => setExported(''), 4000)
+  }
+  const total = share.included.length + share.omitted
+  return (
+    <Panel
+      title="分享与导出"
+      id="share"
+      className="share"
+      extra={
+        <span>
+          {selected.length ? `已选 ${count(selected.length)} 项` : '当前文件'}
+        </span>
+      }
+    >
+      <div className="share-row">
+        <button type="button" onClick={copyLink} disabled={!share.href}>
+          复制分享链接
+        </button>
+        <span role="status" aria-live="polite">
+          {copy}
+        </span>
+        <p className="dim">
+          链接包含当前版本与已勾选文件；未勾选时只包含版本。打开链接会自动恢复选择。
+        </p>
+        {share.omitted > 0 && (
+          <p className="share-warn" role="alert">
+            已选 {count(total)} 项，分享链接上限为 {MAX_SHARE_FILES} 项 /{' '}
+            {MAX_SHARE_QUERY} 字符，仅包含前 {count(share.included.length)} 项；其余{' '}
+            {count(share.omitted)} 项不会恢复。
+          </p>
+        )}
+        <code className="share-url">{share.href}</code>
+      </div>
+      <div className="share-row">
+        <button type="button" onClick={exportJson} disabled={!paths.length}>
+          导出 JSON 清单
+        </button>
+        <span role="status" aria-live="polite">
+          {exported}
+        </span>
+        <p className="dim">
+          包含 version、sha256 与每个文件的 path / sha256 / size；未勾选时导出当前预览文件。
+        </p>
+      </div>
+    </Panel>
   )
 }
 
@@ -429,11 +822,17 @@ const FileRow = React.memo(function FileRow({
 })
 
 // This subtree is keyed by the resolved build, including changes via version search.
-function BuildView({ build, probe }) {
+function BuildView({ build, probe, builds, restore }) {
   const [query, search] = useState('')
   const [active, select] = useState('')
   const [nativeOnly, setNativeOnly] = useState(false)
-  const [checked, setChecked] = useState(() => new Set())
+  const [checked, setChecked] = useState(() => {
+    if (restore?.sha256 !== build.sha256) return new Set()
+    const known = new Set(build.files.map((f) => f.path))
+    return new Set(restore.files.filter((path) => known.has(path)))
+  })
+  const [storage] = useState(() => getStorage())
+  const [groups, setGroups] = useState(() => readGroups(storage))
   const native = useMemo(() => new Set(build.profiles.native), [build])
   const total = nativeOnly ? native.size : build.files.length
   const files = useMemo(() => {
@@ -458,6 +857,24 @@ function BuildView({ build, probe }) {
     () => (single ? [single.path] : selected.map((f) => f.path)),
     [single, selected],
   )
+  const selectedPaths = useMemo(() => selected.map((f) => f.path), [selected])
+  const share = useMemo(
+    () => shareLink(build, selectedPaths, window.location.href),
+    [build, selectedPaths],
+  )
+  // Keep the address bar shareable without adding history entries. The hash
+  // (section anchors) is left alone; copied links drop it.
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href)
+      const next = share.query ? `?${share.query}` : ''
+      if (url.search === next) return
+      url.search = next
+      window.history.replaceState(window.history.state, '', url)
+    } catch {
+      // History may be unavailable in embedded contexts; sharing still works.
+    }
+  }, [share.query])
   const toggle = useCallback((path) => {
     setChecked((prev) => {
       const next = new Set(prev)
@@ -499,6 +916,7 @@ function BuildView({ build, probe }) {
       <Guide build={build} paths={paths} />
       <div className="column">
         <Package build={build} probe={probe} />
+        <VersionDiff builds={builds} build={build} />
         <Panel
           title="文件浏览"
           extra={
@@ -565,6 +983,14 @@ function BuildView({ build, probe }) {
               <span>导出 ↓</span>
             </a>
           </div>
+          <Groups
+            build={build}
+            selected={selected}
+            groups={groups}
+            storage={storage}
+            onGroups={setGroups}
+            onApply={(paths) => setChecked(new Set(paths))}
+          />
           <div className="file-table" ref={table} onKeyDown={navigate}>
             <div className="table-head">
               <span>文件路径</span>
@@ -593,6 +1019,12 @@ function BuildView({ build, probe }) {
             </div>
           )}
         </Panel>
+        <SharePanel
+          build={build}
+          paths={paths}
+          selected={selected}
+          share={share}
+        />
         <ExportFiles
           build={build}
           paths={paths}
@@ -608,6 +1040,16 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
   const [selected, setSelected] = useState('')
   const [versionQuery, setVersionQuery] = useState('')
   const [arch, setArch] = useState('all')
+  // Capture the query before any child can rewrite the address bar, then
+  // validate it against the index once builds arrive.
+  const [initialSearch] = useState(() =>
+    typeof window === 'undefined' ? '' : window.location.search,
+  )
+  const shared = useMemo(
+    () => parseShare(initialSearch, builds),
+    [initialSearch, builds],
+  )
+  const applied = useRef(false)
   const probe = useProbe(builds.some(official))
   const arches = [...new Set(builds.map((b) => b.arch))]
   const filtered = builds.filter(
@@ -617,7 +1059,21 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
         .includes(versionQuery.trim().toLowerCase()) &&
       (arch === 'all' || b.arch === arch),
   )
-  const current = filtered.find((b) => b.sha256 === selected) || filtered[0]
+  useEffect(() => {
+    if (!builds.length || applied.current) return
+    applied.current = true
+    if (shared.build) setSelected(shared.build.sha256)
+  }, [builds.length, shared])
+  const current =
+    filtered.find((b) => b.sha256 === selected) ||
+    (!applied.current &&
+      shared.build &&
+      filtered.find((b) => b.sha256 === shared.build.sha256)) ||
+    filtered[0]
+  const restore =
+    !applied.current && shared.build && shared.files.length
+      ? { sha256: shared.build.sha256, files: shared.files }
+      : null
   useEffect(() => {
     if (!builds.length) return
     function shortcut(e) {
@@ -707,7 +1163,13 @@ const Catalog = React.memo(function Catalog({ builds, moving, children }) {
           </div>
         </Panel>
         {current ? (
-          <BuildView build={current} key={current.sha256} probe={probe} />
+          <BuildView
+            build={current}
+            key={current.sha256}
+            probe={probe}
+            builds={builds}
+            restore={restore}
+          />
         ) : (
           <div id="guide" className="state">
             <p>未找到构建</p>

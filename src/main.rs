@@ -6,6 +6,7 @@ use lqpm::{
 };
 use serde::Serialize;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,6 +38,9 @@ struct Cli {
     /// Limit the transfer, e.g. 128MiB.
     #[arg(long, global=true, value_parser=parse_budget, value_name="SIZE")]
     max_download: Option<u64>,
+    /// Optional HTTPS mirror base URL for DEB and native assets.
+    #[arg(long, global = true, env = "LQPM_MIRROR", value_name = "URL")]
+    mirror: Option<String>,
     /// Number of download attempts per source.
     #[arg(long, global=true, default_value_t=2, value_parser=clap::value_parser!(u32).range(1..=10))]
     retry: u32,
@@ -65,6 +69,9 @@ struct Target {
     locked: bool,
     #[arg(long, value_parser=["native","full"])]
     profile: Option<String>,
+    /// Install or inspect a custom subset of files (repeatable).
+    #[arg(long = "file", action = clap::ArgAction::Append, conflicts_with = "profile")]
+    files: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -165,8 +172,11 @@ enum Command {
     /// Materialize a selected profile in the package store.
     Install {
         version: String,
-        #[arg(long, default_value="full", value_parser=["native", "full"])]
-        profile: String,
+        #[arg(long, value_parser=["native", "full"])]
+        profile: Option<String>,
+        /// Install a custom subset of files (repeatable).
+        #[arg(long = "file", action = clap::ArgAction::Append, conflicts_with = "profile")]
+        files: Vec<String>,
         /// Keep only installed files (`selected`), the DEB (`archive`) or both.
         #[arg(long, value_parser=["full", "archive", "selected"])]
         retain: Option<String>,
@@ -279,9 +289,21 @@ fn describe(build: &Build) {
 fn retention_for(profile: &str, requested: Option<&str>) -> Result<Retention> {
     match requested {
         Some(value) => Retention::parse(value),
-        None if profile == "native" => Ok(Retention::Selected),
+        None if profile == "native" || profile == "custom" => Ok(Retention::Selected),
         None => Ok(Retention::FullTree),
     }
+}
+
+fn select_records(build: &Build, paths: &[String]) -> Result<Vec<lqpm::FileRecord>> {
+    ensure!(!paths.is_empty(), "no files selected");
+    let mut records = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
+    for path in paths {
+        let file = build.file(path)?.clone();
+        ensure!(seen.insert(file.path.clone()), "duplicate file: {path}");
+        records.push(file);
+    }
+    Ok(records)
 }
 
 impl Cli {
@@ -299,6 +321,7 @@ impl Cli {
         DownloadPolicy {
             offline: self.offline,
             max_bytes: self.max_download,
+            mirror: self.mirror.clone(),
             max_attempts: self.retry,
             total_timeout: Duration::from_secs(self.timeout),
             resume: !self.no_resume,
@@ -412,6 +435,20 @@ impl Cli {
         let profile = target.profile.clone().unwrap_or_else(|| "full".into());
         let build = store.resolve_installed(version, &profile)?;
         Ok((build, profile))
+    }
+
+    fn target_selection(
+        &self,
+        store: &Store,
+        target: &Target,
+    ) -> Result<(Build, Vec<lqpm::FileRecord>)> {
+        let build = if target.locked {
+            Lock::load(&env::current_dir()?)?.build
+        } else {
+            let version = target.version.as_deref().context("missing version")?;
+            self.resolve_build(store, version)?
+        };
+        Ok((build.clone(), select_records(&build, &target.files)?))
     }
 
     fn path(&self, path: &Path) -> Result<()> {
@@ -597,20 +634,44 @@ impl Cli {
             Command::Install {
                 version,
                 profile,
+                files,
                 retain,
             } => {
                 self.writable("install a profile")?;
-                let manager = self.manager(&store)?;
-                let retention = retention_for(profile, retain.as_deref())?;
-                let installed = manager
-                    .ensure(version)
-                    .profile(profile)
-                    .retention(retention)
-                    .run()?;
-                if self.json {
-                    json(&installed)?;
+                if !files.is_empty() {
+                    let manager = self.manager(&store)?;
+                    let build = manager.resolve(version)?;
+                    let records = select_records(&build, files)?;
+                    if !store.has_export_source(&build, files)? {
+                        store.fetch_with_policy(&build, &self.download_policy(), None, None)?;
+                    }
+                    let retention = retention_for("custom", retain.as_deref())?;
+                    let root = store.install_selection(&build, records, retention)?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "version": build.version,
+                            "sha256": build.sha256,
+                            "profile": "custom",
+                            "root": root,
+                            "files": files,
+                        }))?;
+                    } else {
+                        self.path(&root)?;
+                    }
                 } else {
-                    self.path(installed.root())?;
+                    let profile = profile.as_deref().unwrap_or("full");
+                    let manager = self.manager(&store)?;
+                    let retention = retention_for(profile, retain.as_deref())?;
+                    let installed = manager
+                        .ensure(version)
+                        .profile(profile)
+                        .retention(retention)
+                        .run()?;
+                    if self.json {
+                        json(&installed)?;
+                    } else {
+                        self.path(installed.root())?;
+                    }
                 }
             }
             Command::Lock => {
@@ -666,8 +727,15 @@ impl Cli {
                 self.path(installed.root())?;
             }
             Command::Path { target, .. } | Command::Verify(target) => {
-                let (build, profile) = self.installed_target(&store, target)?;
-                let dir = store.verify(&build, &profile)?;
+                let (build, profile, dir) = if target.files.is_empty() {
+                    let (build, profile) = self.installed_target(&store, target)?;
+                    let dir = store.verify(&build, &profile)?;
+                    (build, profile, dir)
+                } else {
+                    let (build, files) = self.target_selection(&store, target)?;
+                    let dir = store.verify_selection(&build, &files)?;
+                    (build, "custom".to_owned(), dir)
+                };
                 match self.command {
                     Command::Path { app_dir: true, .. } => self.path(&dir.join("resources/app"))?,
                     Command::Path { .. } => self.path(&dir)?,
@@ -679,37 +747,43 @@ impl Cli {
             }
             Command::Repair { target } => {
                 self.writable("repair an installation")?;
-                let (build, profile) = match self.installed_target(&store, target) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if target.locked {
-                            return Err(error);
-                        }
-                        let version = target.version.as_deref().context("missing version")?;
-                        let profile = target.profile.clone().unwrap_or_else(|| "full".into());
-                        (self.resolve_build(&store, version)?, profile)
+                if !target.files.is_empty() {
+                    let (build, files) = self.target_selection(&store, target)?;
+                    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                    if !store.has_export_source(&build, &paths)? {
+                        store.fetch_with_policy(&build, &self.download_policy(), None, None)?;
                     }
-                };
-                let manager = self.manager(&store)?;
-                let installed = manager
-                    .ensure_build(build)
-                    .profile(&profile)
-                    .retention(Retention::FullTree)
-                    .bundle(false)
-                    .run()?;
-                self.path(installed.root())?;
+                    let dir = store.repair_selection(&build, files, Retention::FullTree)?;
+                    self.path(&dir)?;
+                } else {
+                    let (build, profile) = match self.installed_target(&store, target) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if target.locked {
+                                return Err(error);
+                            }
+                            let version = target.version.as_deref().context("missing version")?;
+                            let profile = target.profile.clone().unwrap_or_else(|| "full".into());
+                            (self.resolve_build(&store, version)?, profile)
+                        }
+                    };
+                    let manager = self.manager(&store)?;
+                    let installed = manager
+                        .ensure_build(build)
+                        .profile(&profile)
+                        .retention(Retention::FullTree)
+                        .bundle(false)
+                        .run()?;
+                    self.path(installed.root())?;
+                }
             }
             Command::Doctor => {
                 let (_, issues) = store.scan()?;
-                let builds = store.installed_builds()?;
                 let mut rows = Vec::new();
                 for installed in store.installed()? {
-                    let (ok, message) = match builds.iter().find(|b| b.sha256 == installed.sha256) {
-                        Some(build) => match store.verify(build, &installed.profile) {
-                            Ok(_) => (true, None),
-                            Err(error) => (false, Some(format!("{error:#}"))),
-                        },
-                        None => (false, Some("missing build metadata".to_owned())),
+                    let (ok, message) = match store.verify_installed(&installed) {
+                        Ok(()) => (true, None),
+                        Err(error) => (false, Some(format!("{error:#}"))),
                     };
                     rows.push(serde_json::json!({
                         "version": installed.version,
@@ -769,16 +843,31 @@ impl Cli {
             }
             Command::Uninstall { target } => {
                 self.writable("uninstall a profile")?;
-                let (build, profile) = self.installed_target(&store, target)?;
-                store.uninstall(&build, &profile)?;
-                if self.json {
-                    json(&serde_json::json!({
-                        "version": build.version,
-                        "profile": profile,
-                        "removed": true,
-                    }))?;
+                if !target.files.is_empty() {
+                    let (build, files) = self.target_selection(&store, target)?;
+                    store.uninstall_selection(&build, &files)?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "version": build.version,
+                            "profile": "custom",
+                            "removed": true,
+                            "files": target.files,
+                        }))?;
+                    } else {
+                        println!("removed {} (custom)", build.version);
+                    }
                 } else {
-                    println!("removed {} ({profile})", build.version);
+                    let (build, profile) = self.installed_target(&store, target)?;
+                    store.uninstall(&build, &profile)?;
+                    if self.json {
+                        json(&serde_json::json!({
+                            "version": build.version,
+                            "profile": profile,
+                            "removed": true,
+                        }))?;
+                    } else {
+                        println!("removed {} ({profile})", build.version);
+                    }
                 }
             }
             Command::Store { command } => {

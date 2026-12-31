@@ -19,9 +19,11 @@ https://github.com/byaku22222/lqpm/releases/download/linuxqq-<版本>-amd64-<摘
 
 ## 从网页提取文件
 
-在[版本目录](https://byaku22222.github.io/lqpm/)选择构建，查看官方源的最近检测结果。可以从腾讯或 [GitHub 备份](https://github.com/byaku22222/lqpm/releases)下载完整 DEB 或 native 运行集。
+在[版本目录](https://byaku22222.github.io/lqpm/)选择构建，查看官方源的最近检测结果。可以从腾讯或 [GitHub 备份](https://github.com/byaku22222/lqpm/releases)下载完整 DEB 或 native 运行集；有 `native` profile 的构建还提供固定地址的 native 运行集与清单直接下载。
 
 勾选文件，或使用「全选筛选结果」「选择 native」。切换筛选条件会保留勾选，切换版本会清空。将对应的 DEB 拖入「导出文件」：单个文件按原名保存，多个文件打成 ZIP，保留 `/opt/QQ/` 下的相对路径。浏览器在本地核对原包和所选文件的 SHA-256，不上传安装包。
+
+网页还提供版本对比面板（基于目录中的文件清单显示新增、删除、修改和未变文件，不下载安装包）、把当前版本与勾选文件写入地址栏的分享链接、选中文件清单的 JSON 导出，以及用浏览器本地存储保存的命名文件分组。分享链接和分组只引用目录中实际存在的构建与文件；本地存储不可用或数据损坏时忽略对应记录。
 
 ## 安装
 
@@ -53,6 +55,20 @@ lqpm get latest resources/app/package.json resources/app/libbugly.so --output-di
 `-o` 仅用于单个文件。`--output-dir` 指向一个尚不存在的目录，父目录需已存在。多文件省略该参数时创建 `linuxqq-<完整版本>`；全部文件校验成功后才写出结果，不覆盖已有文件或目录。`get` 优先使用缓存或已安装目录中的文件，缺失时才下载完整 DEB。
 
 默认的 `full` 包含 `/opt/QQ` 下的常规文件。`native` 仅安装清单列出的原生组件，系统依赖由发行版提供。`LQPM_HOME` 指定本地存储目录。
+
+### 自定义组件
+
+可以只安装构建中的任意文件子集，而不使用预置 profile：
+
+```sh
+lqpm install 3.2.35 --file qq --file resources/app/package.json
+lqpm path 3.2.35 --file qq --file resources/app/package.json --app-dir
+lqpm verify 3.2.35 --file qq --file resources/app/package.json
+lqpm repair 3.2.35 --file qq --file resources/app/package.json
+lqpm uninstall 3.2.35 --file qq --file resources/app/package.json
+```
+
+`--file` 可重复，路径相对于 `/opt/QQ`，并与 `--profile` 互斥。选择结果按文件清单的内容寻址，作为 `custom` profile 记录在安装清单中；相同选择共享安装目录。`--file` 安装默认使用 `selected` 保留策略，未知路径、重复路径或空选择会被拒绝。`path`、`verify`、`repair`、`uninstall` 都接受同一组 `--file` 参数，`--locked` 仍可与它们组合使用。
 
 ### 缓存与磁盘
 
@@ -130,6 +146,12 @@ lqpm update --allow-downgrade
 
 `diff` 和 `plan` 只读取目录中的文件清单，不下载安装包。`update` 默认拒绝降级，也拒绝把同版本号替换为不同摘要；只有显式传入 `--allow-downgrade` 才接受。
 
+### 历史版本与架构支持
+
+公开目录目前收录 3.2.32-52194、3.2.33-52892、3.2.34-53644、3.2.35-54395 和 3.2.36-55723 五个 amd64 构建。前三个构建的腾讯直链已经失效，但其官方地址、大小和摘要可从公开镜像交叉核对，因此保留了原始来源记录，并由本仓库 Releases 提供校验后的 DEB 与 native 运行集备份。更早的版本没有可核验的官方下载地址，没有写入目录。
+
+腾讯官方同时为 Linux 提供 arm64、loongarch64 与 mips64el 安装包，但 LQPM 目前只支持 amd64：目录、索引器、native 运行集命名和客户端校验都以 amd64 为前提。arm64 支持需要先为多架构扩展目录和索引器、定义各架构的 native 文件清单与资产命名、让解析与下载按架构选择构建，并补齐发布和网页测试；在此之前不会生成或伪造 arm64 目录数据。
+
 ### 下载控制
 
 ```sh
@@ -138,13 +160,22 @@ lqpm install 3.2.35 --profile native --retry 3 --timeout 300 --max-download 256M
 
 下载失败会在同一来源上有限重试，支持基于完整摘要的断点续传；官方源不可用时再尝试对应 Release 备份。校验失败或取消不会继续尝试其他内容。`--no-resume` 禁用续传。`--json` 的错误对象包含 `error`、`code` 和 `retryable` 字段。
 
+### 自定义镜像
+
+```sh
+lqpm install 3.2.35 --profile native --mirror https://mirror.example/linuxqq
+LQPM_MIRROR=https://mirror.example/linuxqq lqpm install 3.2.35 --profile full
+```
+
+`--mirror`（或环境变量 `LQPM_MIRROR`）指定一个 HTTPS 基址，其下按 Release 中的相同文件名提供 `linuxqq_<版本>_<架构>.deb`、`linuxqq_<版本>_<架构>_native.tar.xz` 和 `linuxqq_<版本>_<架构>_native.json`。地址不能带凭据、查询参数或片段。下载顺序为腾讯官方源、镜像、GitHub 备份；镜像只改变传输路径，文件仍需通过目录清单中的大小与 SHA-256 校验，校验失败或取消会立即停止，不会回退到其他来源。离线或只读场景不会访问镜像。
+
 ## 在 Rust 中使用
 
 库和 CLI 来自同一个包。只使用库时，禁用默认功能即可省去命令行解析依赖：
 
 ```toml
 [dependencies]
-lqpm = { version = "0.3", default-features = false }
+lqpm = { version = "0.4", default-features = false }
 ```
 
 推荐使用高层 `Manager`：

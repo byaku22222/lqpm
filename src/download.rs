@@ -15,6 +15,9 @@ use url::Url;
 pub struct DownloadPolicy {
     pub offline: bool,
     pub max_bytes: Option<u64>,
+    /// Optional HTTPS mirror base URL serving `linuxqq_<version>_<arch>.deb`
+    /// and the native bundle assets under the same names as the Release.
+    pub mirror: Option<String>,
     pub max_attempts: u32,
     pub connect_timeout: Duration,
     pub total_timeout: Duration,
@@ -27,6 +30,7 @@ impl Default for DownloadPolicy {
         Self {
             offline: false,
             max_bytes: None,
+            mirror: None,
             max_attempts: 2,
             connect_timeout: Duration::from_secs(20),
             total_timeout: Duration::from_secs(600),
