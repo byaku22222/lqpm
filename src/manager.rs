@@ -438,7 +438,7 @@ impl<'a> EnsureRequest<'a> {
                         reused: false,
                     });
                 }
-                Err(error) if format!("{error:#}").contains("CACHE_MISS") && attempt + 1 < 3 => {
+                Err(error) if attempt + 1 < 3 && concurrent_retry(&error) => {
                     last_error = Some(error);
                 }
                 Err(error) => return Err(error),
@@ -446,6 +446,11 @@ impl<'a> EnsureRequest<'a> {
         }
         Err(last_error.unwrap_or_else(|| anyhow!("installation failed")))
     }
+}
+
+fn concurrent_retry(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("CACHE_MISS") || text.contains("OFFLINE_MISS")
 }
 
 #[cfg(test)]

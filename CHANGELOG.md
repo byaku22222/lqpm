@@ -2,6 +2,12 @@
 
 本文件记录 LQPM 的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- 修复并发安装期间，后启动的进程可能因另一个进程清理缓存而误报 `OFFLINE_MISS` 的问题。
+
 ## [0.4.0] - 2026-12-31
 
 ### 新增
