@@ -1,0 +1,81 @@
+name: Publish lqpm
+
+on:
+  # Manual runs and changes to this workflow only run the preflight.
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish.yml']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lqpm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'byaku22222/lqpm' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'push' && github.ref_type == 'tag' &&
+        github.event.created && !github.event.deleted))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check Actions secret configuration without exposing the token
+        env:
+          HAS_SECRET: ${{ secrets.CRATES_IO_LQPM_TOKEN != '' }}
+          HAS_VARIABLE: ${{ vars.CRATES_IO_LQPM_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_VARIABLE" == true ]]; then
+            echo "::error::Remove the plain Actions variable, revoke the token and add a replacement as a repository secret."
+            exit 1
+          fi
+          if [[ "$HAS_SECRET" != true ]]; then
+            echo "::error::Set CRATES_IO_LQPM_TOKEN under Actions repository secrets."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release version and commit
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "lqpm") | .version')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || {
+              echo "::error::Tag must match the lqpm package version v$version."
+              exit 1
+            }
+            main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+            [[ "$(git rev-parse HEAD)" == "$main" ]] || {
+              echo "::error::Only tag the current main commit."
+              exit 1
+            }
+          fi
+          echo "Checking lqpm $version"
+      - run: make check
+      - run: cargo test --locked -p lqpm --no-default-features
+      - run: cargo publish --locked -p lqpm --registry crates-io --dry-run
+
+  publish:
+    needs: preflight
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The preflight already built the packaged crate. Do not run build scripts
+      # a second time with the registry credential in their environment.
+      - name: Publish lqpm to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_LQPM_TOKEN }}
+        run: cargo publish --locked -p lqpm --registry crates-io --no-verify
