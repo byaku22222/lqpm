@@ -1695,7 +1695,14 @@ impl Store {
     ) -> Result<PathBuf> {
         let dir = self.target(build, profile)?;
         if !dir.try_exists()? {
-            self.ensure_tree(build)?;
+            if let Err(error) = self.ensure_tree(build) {
+                // Another process may have completed the installation and
+                // applied its retention policy before we acquired the lock.
+                if dir.try_exists()? {
+                    return self.verify(build, profile);
+                }
+                return Err(error);
+            }
         }
         let tree = self.cache(build).join("tree");
         self.install_from(
