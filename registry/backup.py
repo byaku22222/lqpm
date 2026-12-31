@@ -15,6 +15,7 @@ from registry.maintain import records
 
 
 REPO = 'byaku22222/lqpm'
+MIRROR_REPO = 'soloxiaoye2022/QQ-Linux'
 MARKER = '<!-- lqpm:deb:v1 -->'
 
 
@@ -42,24 +43,59 @@ def verify(path, build):
         raise ValueError(f"invalid DEB for {build['version']}")
 
 
+def mirror_url(build):
+    version = build['version']
+    return (f'https://github.com/{MIRROR_REPO}/releases/download/'
+            f'{version}/QQ-{version}-amd64.deb')
+
+
+def mirror_by_digest(build):
+    """Find a pinned historical asset even when the mirror tag differs from
+    the DEB's internal version (for example 3.2.32-260812 vs 3.2.32-52194)."""
+    cmd = ['gh', 'api', f'repos/{MIRROR_REPO}/releases?per_page=100',
+           '--paginate', '--slurp']
+    pages = json.loads(subprocess.check_output(cmd, text=True))
+    expected = 'sha256:' + build['sha256']
+    for page in pages:
+        for release in page:
+            for asset in release.get('assets') or []:
+                if (asset.get('state') == 'uploaded'
+                        and asset.get('size') == build['size']
+                        and asset.get('digest') == expected):
+                    url = asset.get('browser_download_url')
+                    if isinstance(url, str):
+                        return url
+    return None
+
+
 def recover(build, path):
     # A mirror may recover an already pinned digest, never introduce a build.
     version = build['version']
-    mirror = (f'https://github.com/soloxiaoye2022/QQ-Linux/releases/download/'
-              f'{version}/QQ-{version}-amd64.deb')
-    for url in (build['source_url'], mirror):
+    mirror = mirror_url(build)
+    urls = [build['source_url'], mirror]
+    discovered = False
+    while urls:
+        url = urls.pop(0)
         cmd = ['curl', '-q', '--fail', '--silent', '--show-error', '--proto', '=https',
                '--connect-timeout', '15', '--max-time', '120', '--max-filesize',
                str(build['size']), '--output', str(path)]
-        if url == mirror:
+        if url != build['source_url']:
             cmd += ['--location', '--max-redirs', '3', '--proto-redir', '=https',
                     '--retry', '2', '--retry-all-errors', '--retry-max-time', '180']
         if subprocess.run([*cmd, url]).returncode:
+            if url == mirror and not discovered:
+                discovered = True
+                try:
+                    found = mirror_by_digest(build)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    found = None
+                if found and found not in urls:
+                    urls.append(found)
             continue
         try:
             verify(path, build)
         except ValueError:
-            if url == mirror:
+            if url != build['source_url']:
                 raise
             print(f'Upstream bytes differ for {version}; checking pinned backup', flush=True)
             continue

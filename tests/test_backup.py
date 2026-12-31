@@ -96,6 +96,26 @@ class ReleaseBackup(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.recover(self.build, self.package)
 
+    @patch('registry.backup.mirror_by_digest')
+    @patch('registry.backup.subprocess.run')
+    def test_history_recovery_finds_mismatched_mirror_tag_by_digest(self, run, find):
+        discovered = ('https://github.com/soloxiaoye2022/QQ-Linux/releases/download/'
+                      '3.2.32-260812/QQ-3.2.32-260812-amd64.deb')
+        find.return_value = discovered
+        run.side_effect = [Mock(returncode=22), Mock(returncode=22), Mock(returncode=0)]
+        self.assertEqual(backup.recover(self.build, self.package), discovered)
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list],
+                         [self.build['source_url'], backup.mirror_url(self.build), discovered])
+        find.assert_called_once_with(self.build)
+
+    @patch('registry.backup.mirror_by_digest', return_value=None)
+    @patch('registry.backup.subprocess.run')
+    def test_history_recovery_fails_without_matching_mirror_asset(self, run, find):
+        run.side_effect = [Mock(returncode=22), Mock(returncode=22)]
+        with self.assertRaises(RuntimeError):
+            backup.recover(self.build, self.package)
+        find.assert_called_once_with(self.build)
+
     @patch('registry.backup.releases', return_value={})
     @patch('registry.backup.publish')
     def test_only_admitted_bytes_can_be_staged(self, publish, releases):
